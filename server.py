@@ -366,7 +366,7 @@ inp.focus();
     const r=await fetch('/health');
     const d=await r.json();
     if(!d.key_set){
-      fadeIn(respEl,'No API key found. Run: setx GEMINI_API_KEY "AIza..." in a terminal, then restart the server.');
+      fadeIn(respEl,'No API key found. Add GROQ_API_KEY=gsk_... (or GEMINI_API_KEY) to the .env file, then restart the server.');
     }
   }catch(e){
     fadeIn(respEl,'Cannot reach server. Open Jarvis.bat on your PC first, then refresh this page.');
@@ -386,7 +386,7 @@ def index():
 
 @app.route('/health')
 def health():
-    return jsonify(ok=True, key_set=bool(config.GEMINI_API_KEY))
+    return jsonify(ok=True, key_set=bool(config.LLM_KEY))
 
 
 @app.route('/chat', methods=['POST'])
@@ -396,7 +396,7 @@ def chat():
     if not command:
         return jsonify(reply='')
     try:
-        if config.USE_LLM and bool(config.GEMINI_API_KEY):
+        if config.USE_LLM and bool(config.LLM_KEY):
             reply = brain.llm_agent(command)
         else:
             reply = brain.rule_based(command)
@@ -420,7 +420,8 @@ def _local_ip():
 
 if __name__ == '__main__':
     ip   = _local_ip()
-    port = 5000
+    # macOS AirPlay Receiver occupies port 5000, so default to 5050.
+    port = int(os.environ.get('ADU_PORT', 5050))
 
     print("\n" + "="*46)
     print(f"  {config.ASSISTANT_NAME} is running!")

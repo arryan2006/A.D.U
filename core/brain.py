@@ -4,12 +4,108 @@ Two modes:
   - llm_agent()  : Gemini understands free speech and controls your device. (DEFAULT)
   - rule_based() : tiny keyword fallback used only if no API key is set.
 """
+import json
 import re
+import requests
 import config
 from core import skills
 
 
+def _system_prompt():
+    return (
+        f"You are {config.ASSISTANT_NAME}, a helpful home voice assistant running on the user's "
+        f"own computer. The user has authorised you to control this device. "
+        f"Their home city is {config.HOME_CITY}.\n"
+        f"Use tools to open/close apps, open websites, get time/date, weather, news, or search. "
+        f"For general knowledge, math, or conversation: answer directly.\n"
+        f"Replies will be spoken aloud — keep them to 1-3 short natural sentences. No markdown."
+    )
+
+
 def llm_agent(command):
+    if config.LLM_PROVIDER == "groq":
+        return groq_agent(command)
+    return gemini_agent(command)
+
+
+# =========================================================
+# Groq (OpenAI-compatible API, called with plain `requests`)
+# =========================================================
+_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def _tool(name, desc, params=None):
+    props = {p: {"type": "string", "description": d} for p, d in (params or {}).items()}
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props, "required": list(props)},
+    }}
+
+
+_GROQ_TOOLS = [
+    _tool("open_app", "Open or launch an app on this computer, e.g. Safari, Spotify, Google Chrome.",
+          {"name": "The app's name as macOS/Windows knows it"}),
+    _tool("close_app", "Close or quit a running app on this computer.", {"name": "The app's name"}),
+    _tool("open_website", "Open a website or URL in the default browser.", {"url": "The URL or domain"}),
+    _tool("weather", "Get current weather for a city.", {"city": "City name"}),
+    _tool("news", "Get today's top news headlines."),
+    _tool("get_time", "Get the current local time on this computer."),
+    _tool("get_date", "Get today's date."),
+    _tool("web_search", "Search the web — opens the browser with Google results.", {"query": "Search query"}),
+]
+
+_SKILLS = {
+    "open_app": lambda a: skills.open_app(a.get("name", "")),
+    "close_app": lambda a: skills.close_app(a.get("name", "")),
+    "open_website": lambda a: skills.open_website(a.get("url", "")),
+    "weather": lambda a: skills.weather(a.get("city") or config.HOME_CITY),
+    "news": lambda a: skills.news(),
+    "get_time": lambda a: skills.get_time(),
+    "get_date": lambda a: skills.get_date(),
+    "web_search": lambda a: skills.web_search(a.get("query", "")),
+}
+
+
+def groq_agent(command):
+    messages = [{"role": "system", "content": _system_prompt()},
+                {"role": "user", "content": command}]
+    headers = {"Authorization": f"Bearer {config.GROQ_API_KEY}"}
+    try:
+        for _ in range(8):
+            r = requests.post(_GROQ_URL, headers=headers, timeout=30, json={
+                "model": config.GROQ_MODEL, "messages": messages,
+                "tools": _GROQ_TOOLS, "tool_choice": "auto", "temperature": 0.3,
+            })
+            if r.status_code == 401:
+                return "Your Groq API key looks invalid. Check GROQ_API_KEY in the .env file."
+            if r.status_code == 429:
+                return "Groq rate limit reached. Wait a minute and try again."
+            r.raise_for_status()
+            msg = r.json()["choices"][0]["message"]
+            calls = msg.get("tool_calls") or []
+            if not calls:
+                return (msg.get("content") or "Done.").strip()
+            messages.append({"role": "assistant", "content": msg.get("content") or "",
+                             "tool_calls": calls})
+            for call in calls:
+                fn = call["function"]["name"]
+                try:
+                    args = json.loads(call["function"].get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                handler = _SKILLS.get(fn)
+                result = handler(args) if handler else f"Unknown tool {fn}"
+                messages.append({"role": "tool", "tool_call_id": call["id"],
+                                 "content": str(result)})
+        return "Done."
+    except Exception as e:
+        return f"Something went wrong: {e}"
+
+
+# =========================================================
+# Gemini
+# =========================================================
+def gemini_agent(command):
     from google import genai
     from google.genai import types
 
@@ -49,14 +145,7 @@ def llm_agent(command):
         """Search the web for a query — opens the browser with Google results."""
         return skills.web_search(query)
 
-    system = (
-        f"You are {config.ASSISTANT_NAME}, a helpful home voice assistant running on the user's "
-        f"own computer. The user has authorised you to control this device. "
-        f"Their home city is {config.HOME_CITY}.\n"
-        f"Use tools to open/close apps, open websites, get time/date, weather, news, or search. "
-        f"For general knowledge, math, or conversation: answer directly.\n"
-        f"Replies will be spoken aloud — keep them to 1-3 short natural sentences. No markdown."
-    )
+    system = _system_prompt()
 
     all_tools = [open_app, close_app, open_website, weather, news, get_time, get_date, web_search]
 
@@ -64,7 +153,7 @@ def llm_agent(command):
         # Automatic function calling: the SDK calls our Python functions itself,
         # loops until Gemini is done, and returns the final text response.
         chat = client.chats.create(
-            model=config.LLM_MODEL,
+            model=config.GEMINI_MODEL,
             config=types.GenerateContentConfig(
                 system_instruction=system,
                 tools=all_tools,

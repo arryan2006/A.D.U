@@ -1,4 +1,5 @@
-google-generativeai
+google-genai
+flask
 SpeechRecognition
 pyttsx3
 PyAudio

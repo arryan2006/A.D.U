@@ -388,7 +388,7 @@ class ADUApp:
         self._entry.config(state=tk.DISABLED)
 
         def worker():
-            if config.USE_LLM and bool(config.GEMINI_API_KEY):
+            if config.USE_LLM and bool(config.LLM_KEY):
                 reply = brain.llm_agent(command)
             else:
                 reply = brain.rule_based(command)

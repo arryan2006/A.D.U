@@ -13,11 +13,11 @@ EXIT_WORDS = {"exit", "quit", "stop", "goodbye", "bye", "shut down"}
 
 
 def _llm_ready():
-    return config.USE_LLM and bool(config.GEMINI_API_KEY)
+    return config.USE_LLM and bool(config.LLM_KEY)
 
 
 def _startup_notice():
-    if config.USE_LLM and not config.GEMINI_API_KEY:
+    if config.USE_LLM and not config.LLM_KEY:
         print("[!] USE_LLM is True but no GEMINI_API_KEY found.")
         print("    Running in BASIC mode (few commands only).")
         print("    Get a free key at aistudio.google.com, then set GEMINI_API_KEY.\n")
