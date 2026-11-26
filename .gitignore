@@ -5,3 +5,5 @@ build/
 dist/
 *.spec.bak
 .env
+adu_chats.json
+adu_chats.json.tmp

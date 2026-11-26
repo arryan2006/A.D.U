@@ -1,5 +1,8 @@
 google-genai
 flask
+# Only needed for `python adu.py train` (already installed on Kaggle):
+# pandas
+# scikit-learn
 SpeechRecognition
 pyttsx3
 PyAudio
