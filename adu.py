@@ -48,7 +48,12 @@ import threading
 import webbrowser
 import xml.etree.ElementTree as ET
 
-HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+try:
+    HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+except NameError:            # pasted into a Jupyter / Kaggle notebook cell: no __file__
+    HERE = os.getcwd()
+IN_NOTEBOOK = "ipykernel" in sys.modules
+ON_KAGGLE = os.path.isdir("/kaggle/input")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -637,12 +642,13 @@ class ChatStore:
 # ═════════════════════════════════════════════════════════════════════════════
 # 7. TRAINING — run on Kaggle (or anywhere with pandas + scikit-learn)
 # ═════════════════════════════════════════════════════════════════════════════
-_TEXT_COLS = ["text", "command", "utterance", "utterances", "sentence", "query", "instruction",
+_TEXT_COLS = ["text", "command", "utterance", "utterances", "utt", "sentence", "query", "query_text",
+              "instruction", "user_input", "request",
               "input", "question", "prompt", "pattern", "patterns", "message", "phrase", "sample"]
 _LABEL_COLS = ["intent", "intents", "label", "labels", "category", "class", "tag", "target",
                "action", "skill", "y"]
 _RESP_COLS = ["response", "responses", "answer", "reply", "output"]
-_DATA_EXT = (".csv", ".tsv", ".txt", ".json", ".jsonl", ".xlsx", ".xls", ".parquet")
+_DATA_EXT = (".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".xls", ".parquet")
 
 
 def _read_json_dataset(path):
@@ -674,19 +680,41 @@ def _read_json_dataset(path):
     return pd.DataFrame(data), {}
 
 
-def _read_any(path):
+_MAX_JSON_BYTES = 300e6      # a single JSON document bigger than this can't be loaded safely
+
+
+def _read_any(path, max_rows=None):
+    """Read a data file. `max_rows` reads only the first rows, so a 100 GB
+    JSONL / CSV / Parquet file is sampled instead of loaded into memory."""
     import pandas as pd
     ext = os.path.splitext(path)[1].lower()
-    if ext in (".json", ".jsonl"):
-        return _read_json_dataset(path) if ext == ".json" else (pd.read_json(path, lines=True), {})
+    if ext == ".jsonl":
+        return pd.read_json(path, lines=True, nrows=max_rows), {}
+    if ext == ".json":
+        size = os.path.getsize(path)
+        if size > _MAX_JSON_BYTES:
+            # Many big ".json" files are really JSON-lines (one record per line) and can be
+            # sampled. A single giant document (no newline early on) can't be.
+            with open(path, "rb") as f:
+                head = f.read(8_000_000)
+            if b"\n" not in head.rstrip(b"\n"):
+                raise ValueError(f"one {size / 1e9:.1f} GB JSON document, not one record per line "
+                                 f"— too large to load")
+            return pd.read_json(path, lines=True, nrows=max_rows or 100_000), {}
+        return _read_json_dataset(path)
     if ext in (".xlsx", ".xls"):
-        return pd.read_excel(path), {}
+        return pd.read_excel(path, nrows=max_rows), {}
     if ext == ".parquet":
+        if max_rows:
+            import pyarrow.parquet as pq
+            batch = next(pq.ParquetFile(path).iter_batches(batch_size=max_rows), None)
+            return (batch.to_pandas() if batch is not None else pd.DataFrame()), {}
         return pd.read_parquet(path), {}
     sep = "\t" if ext == ".tsv" else None
     for enc in ("utf-8", "latin-1"):
         try:
-            return pd.read_csv(path, sep=sep, engine="python", encoding=enc, on_bad_lines="skip"), {}
+            return pd.read_csv(path, sep=sep, engine="python", encoding=enc,
+                               on_bad_lines="skip", nrows=max_rows), {}
         except UnicodeDecodeError:
             continue
     raise ValueError(f"Can't read {path}")
@@ -706,39 +734,72 @@ def _pick_col(df, wanted, explicit, avoid=()):
     return None
 
 
-def load_dataset(data_path, text_col=None, label_col=None):
-    """Load every data file under `data_path` into one (text, label) table."""
+def _detect_cols(df, text_col=None, label_col=None):
+    """Find (text column, label column), or (None, None) if this isn't intent data."""
+    t = _pick_col(df, _TEXT_COLS, text_col)
+    l = _pick_col(df, _LABEL_COLS, label_col, avoid=(t,))
+    if t is not None and l is not None:          # found by name (intent, label, ...) or given
+        return t, l
+    idlike = re.compile(r"(^|_)(id|url|uri|link|href|path|file|filename|hash|uuid|doi|"
+                        r"source|src|date|timestamp)s?$|^unnamed", re.I)
+    # Candidate columns: hold plain strings (not lists/dicts/numbers) and aren't ids/urls.
+    strs = [c for c in df.columns if c not in (t, l) and not idlike.search(str(c))
+            and df[c].dtype == object and df[c].map(lambda v: isinstance(v, str)).mean() > 0.9]
+    longest = lambda cols: max(cols, key=lambda c: df[c].str.len().mean()) if cols else None
+    if t is None and l is not None:              # label known by name: text = longest string column
+        t = longest(strs)
+    elif t is not None and l is None:            # text known: a label must be the only other string column
+        l = strs[0] if len(strs) == 1 else None
+    elif len(strs) == 2:                         # nothing named: only a plain two-column file qualifies
+        t = longest(strs)
+        l = next(c for c in strs if c != t)
+    if t is None or l is None:
+        return None, None
+    # A real label column repeats (few distinct values) and is shorter than the text.
+    if df[l].nunique() > max(2, 0.2 * len(df)) \
+            or df[l].astype(str).str.len().mean() >= df[t].astype(str).str.len().mean():
+        return None, None
+    return t, l
+
+
+def load_dataset(data_path, text_col=None, label_col=None, max_rows=300_000):
+    """Load every data file under `data_path` (a file, a folder, or a list of
+    them) into one (text, label) table. Each file gives at most `max_rows` rows (0 = no cap)."""
     import pandas as pd
     paths = []
-    if os.path.isdir(data_path):
-        for root, _, files in os.walk(data_path):
-            paths += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(_DATA_EXT)]
-    else:
-        paths = [data_path]
+    for dp in ([data_path] if isinstance(data_path, str) else data_path):
+        if os.path.isdir(dp):
+            for root, _, files in os.walk(dp):
+                paths += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(_DATA_EXT)]
+        elif os.path.exists(dp):
+            paths.append(dp)
+        else:
+            raise SystemExit(f"Not found: {dp}")
     if not paths:
         raise SystemExit(f"No data files ({', '.join(_DATA_EXT)}) found in {data_path}")
 
     frames, responses = [], {}
     for p in paths:
+        # Peek at the first 1,000 rows to find the columns; only read more if usable.
         try:
-            df, resp = _read_any(p)
+            df, resp = _read_any(p, 1000)
         except Exception as e:
-            print(f"  skip {p}: {e}")
+            print(f"  skip {os.path.basename(p)}: {e}")
             continue
         for k, v in resp.items():
             responses.setdefault(k, []).extend(v)
         if df is None or df.empty:
             continue
-        t = _pick_col(df, _TEXT_COLS, text_col)
-        l = _pick_col(df, _LABEL_COLS, label_col, avoid=(t,))
-        if t is None or l is None:                       # guess: longest text vs fewest uniques
-            obj = [c for c in df.columns if df[c].dtype == object]
-            if len(obj) < 2:
-                print(f"  skip {p}: can't tell text/label columns ({list(df.columns)}); "
-                      f"use --text-col / --label-col")
-                continue
-            t = t or max(obj, key=lambda c: df[c].astype(str).str.len().mean())
-            l = l or min((c for c in obj if c != t), key=lambda c: df[c].nunique())
+        t, l = _detect_cols(df, text_col, label_col)
+        if t is None:
+            print(f"  skip {os.path.basename(p)}: no intent/label column found "
+                  f"({list(map(str, df.columns))[:8]}); set --text-col / --label-col if it has one")
+            continue
+        if len(df) >= 1000 and max_rows != 1000:          # more rows than the peek: read them
+            df, _ = _read_any(p, max_rows or None)
+            if max_rows and len(df) >= max_rows:
+                print(f"  note: {os.path.basename(p)} capped at its first {max_rows:,} rows "
+                      f"(file is {os.path.getsize(p) / 1e9:.1f} GB; change with --max-rows)")
         r = _pick_col(df, _RESP_COLS, None, avoid=(t, l))
         part = pd.DataFrame({"text": df[t].astype(str), "label": df[l].astype(str)})
         if r is not None:
@@ -770,8 +831,8 @@ def train(args):
     except ImportError:
         raise SystemExit("Training needs pandas + scikit-learn:  pip install pandas scikit-learn")
 
-    print(f"\nLoading data from {args.data}")
-    df, responses = load_dataset(args.data, args.text_col, args.label_col)
+    print(f"\nLoading data from {', '.join(args.data)}")
+    df, responses = load_dataset(args.data, args.text_col, args.label_col, args.max_rows)
     if not args.keep_labels:
         df["label"] = df["label"].map(_canon)
         responses = {_canon(k): v for k, v in responses.items()}
@@ -838,7 +899,7 @@ def train(args):
         "intercept": [round(float(b), 6) for b in clf.intercept_],
         "responses": {k: v for k, v in responses.items() if k in set(map(str, clf.classes_))},
         "meta": {"trained": datetime.datetime.now().isoformat(timespec="seconds"),
-                 "examples": len(df), "source": str(args.data)},
+                 "examples": len(df), "source": ", ".join(args.data)},
     }
     with open(out, "w", encoding="utf-8") as f:
         json.dump(model, f, ensure_ascii=False, separators=(",", ":"))
@@ -852,6 +913,69 @@ def train(args):
     skills = sorted(set(map(_canon, clf.classes_)) & set(SKILL_INTENTS))
     print(f"Labels that trigger actions: {', '.join(skills) or 'none'}")
     print("Next: download adu_model.json and put it next to adu.py.\n")
+
+
+def list_datasets(root):
+    """Print every dataset under `root`: its files, and for text data the
+    rows, columns and which text/label columns ADU would train on."""
+    if not os.path.isdir(root):
+        raise SystemExit(f"No folder at {root}")
+    import collections
+    print(f"\nDatasets in {root}\n" + "=" * 60)
+    # A dataset = the first folder level that holds files (Kaggle nests some as owner/slug).
+    groups = collections.OrderedDict()
+    for d, subdirs, files in sorted(os.walk(root)):
+        subdirs.sort()
+        if not files:
+            continue
+        rel = os.path.relpath(d, root).split(os.sep)
+        key = rel[0] if rel[0] != "." else "(top level)"
+        if key == "datasets" and len(rel) >= 3:          # /kaggle/input/datasets/<owner>/<slug>
+            key = "/".join(rel[1:3])
+        groups.setdefault(key, []).extend(os.path.join(d, f) for f in sorted(files))
+
+    usable = []
+    for name, paths in groups.items():
+        size = sum(os.path.getsize(p) for p in paths) / 1e6
+        exts = collections.Counter(os.path.splitext(p)[1].lower() or "(none)" for p in paths)
+        print(f"\n■ {name}   — {len(paths):,} files, {size:,.1f} MB   "
+              + ", ".join(f"{n}×{e}" for e, n in exts.most_common(6)))
+        data_files = [p for p in paths if p.lower().endswith(_DATA_EXT)]
+        if not data_files:
+            print("   no text-data files (images/audio/other) — ADU can't train on this")
+            continue
+        for p in data_files[:8]:
+            label = os.path.relpath(p, root)
+            try:
+                df, resp = _read_any(p, max_rows=1000)
+                sampled = len(df) >= 1000
+                cols = [str(c) for c in df.columns]
+                t, lab = _detect_cols(df)
+                if t is not None:
+                    verdict = f"ADU will use text='{t}', label='{lab}' ({df[lab].nunique():,} labels)"
+                elif _pick_col(df, _TEXT_COLS, None) is not None:
+                    verdict = "text only, no intent/label column — not usable for ADU's training"
+                else:
+                    verdict = "no command text + label columns — not an intent dataset"
+                if t is not None and lab is not None:
+                    usable.append(os.path.dirname(p))
+                rows = (f"first 1,000 rows sampled of {os.path.getsize(p) / 1e6:,.0f} MB"
+                        if sampled else f"{len(df):,} rows")
+                print(f"   {label}: {rows}; columns {cols[:8]}{' …' if len(cols) > 8 else ''}")
+                print(f"      → {verdict}" + (f"; {len(resp)} tags with responses" if resp else ""))
+                if t is not None:
+                    print(f"      e.g. {str(df[t].iloc[0])[:70]!r}"
+                          + (f" → {str(df[lab].iloc[0])[:30]!r}" if lab is not None else ""))
+            except Exception as e:
+                print(f"   {label}: couldn't read ({str(e)[:80]})")
+        if len(data_files) > 8:
+            print(f"   … and {len(data_files) - 8} more data files")
+    print("\n" + "=" * 60)
+    if usable:
+        print("Train on one dataset:   main(['train', '--data', '<folder above>'])   in a notebook")
+        print("                        python adu.py train --data <folder>          in a terminal")
+    else:
+        print("No dataset here has recognisable text + label columns.")
 
 
 def predict_cli(args):
@@ -1865,7 +1989,8 @@ def main(argv=None):
     sub.add_parser("text", help="type commands in the terminal")
 
     t = sub.add_parser("train", help="train the offline brain on your dataset(s)")
-    t.add_argument("--data", required=True, help="dataset file or folder (e.g. /kaggle/input/<name>)")
+    t.add_argument("--data", required=True, nargs="+",
+                   help="one or more dataset files or folders (e.g. /kaggle/input/<name>)")
     t.add_argument("--text-col", help="column holding the command text (auto-detected)")
     t.add_argument("--label-col", help="column holding the intent / label (auto-detected)")
     t.add_argument("--out", help="output path (default: /kaggle/working/adu_model.json on Kaggle)")
@@ -1873,6 +1998,8 @@ def main(argv=None):
     t.add_argument("--max-features", type=int, default=30000, help="vocabulary cap per feature type")
     t.add_argument("--C", type=float, default=10.0, help="LogisticRegression strength (higher = less regularised)")
     t.add_argument("--min-per-label", type=int, default=2, help="drop labels with fewer examples")
+    t.add_argument("--max-rows", type=int, default=300_000,
+                   help="read at most this many rows from each file (0 = all); protects against huge files")
     t.add_argument("--no-builtin", action="store_true", help="don't add ADU's built-in skill examples")
     t.add_argument("--keep-labels", action="store_true",
                    help="don't rename dataset labels like 'time'/'search' to ADU's skill names")
@@ -1880,10 +2007,20 @@ def main(argv=None):
     pr = sub.add_parser("predict", help="test the trained model on some text")
     pr.add_argument("text", nargs="+")
 
-    # Kaggle/Jupyter pass their own flags (-f kernel.json); ignore them.
+    ds = sub.add_parser("datasets", help="list the datasets in a folder and what ADU can train on")
+    ds.add_argument("--data", default="/kaggle/input", help="folder to inspect (default: /kaggle/input)")
+
+    # In a notebook, sys.argv holds the kernel's own flags (-f kernel.json) — never parse those.
+    if argv is None and IN_NOTEBOOK:
+        argv = []
     args, _ = p.parse_known_args(argv)
-    mode = args.mode or "web"
-    if mode == "train":
+    mode = args.mode or ("datasets" if IN_NOTEBOOK and ON_KAGGLE else "help" if IN_NOTEBOOK else "web")
+    if mode == "help":
+        p.print_help()
+        print('\nIn a notebook, call e.g.  main(["train", "--data", "/path/to/dataset"])')
+    elif mode == "datasets":
+        list_datasets(getattr(args, "data", "/kaggle/input"))
+    elif mode == "train":
         train(args)
     elif mode == "predict":
         predict_cli(args)
