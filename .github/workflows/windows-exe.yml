@@ -64,13 +64,16 @@ jobs:
           foreach ($mode in "web", "desktop") {
             $p = Start-Process $exe -ArgumentList $mode -PassThru
             $ok = $false
-            foreach ($i in 1..60) {
+            foreach ($i in 1..150) {
               try { $h = Invoke-RestMethod http://localhost:5050/health -TimeoutSec 2; $ok = $h.ok; break } catch { Start-Sleep 1 }
             }
+            "ADU.exe $mode answered after about $i s"
             Start-Sleep 5
             $alive = -not $p.HasExited
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            Start-Sleep 2
+            Get-Process ADU -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 3
+            $log = "$env:APPDATA\ADU\adu.log"
+            if (Test-Path $log) { "--- adu.log ---"; Get-Content $log -Tail 60 }
             if (-not ($ok -and $alive)) { throw "ADU.exe $mode failed (health=$ok, running=$alive)" }
             "ADU.exe $mode OK"
           }

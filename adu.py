@@ -65,6 +65,15 @@ if getattr(sys, "frozen", False):
 else:
     DATA_DIR = HERE
 
+# A windowed app (ADU.exe / ADU.app) has no console: keep its output in DATA_DIR/adu.log.
+if getattr(sys, "frozen", False) and (sys.stdout is None or sys.stderr is None):
+    try:
+        _log = open(os.path.join(DATA_DIR, "adu.log"), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or _log
+        sys.stderr = sys.stderr or _log
+    except OSError:
+        pass
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 1. SETTINGS
