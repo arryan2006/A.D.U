@@ -66,9 +66,45 @@ Now Claude itself picks the right tool — so loose phrasing like
 
 ---
 
+## Apps: desktop and phone
+
+ADU's brain runs on your computer. The **desktop app** is ADU in its own window. The
+**phone app** is a remote for it: what you say on the phone runs on the computer.
+
+### Desktop app (macOS)
+```bash
+packaging/build_mac.sh            # builds dist/ADU.app   (add --install to copy it to /Applications)
+```
+Double-click `ADU.app`. Its chats, pairing code and `.env` key live in
+`~/Library/Application Support/ADU` (the first build copies them from this folder).
+Without building: `python adu.py desktop`.
+
+### Phone app (iPhone + Android)
+1. On the computer, open ADU and click **Connect phone** (bottom-left). It shows an address and a code.
+2. In the phone app, enter both. Phone and computer must be on the same Wi-Fi.
+
+No app installed? Scan the QR code in **Connect phone** with the phone's camera: ADU opens in the
+browser, and **Add to Home Screen** keeps it like an app.
+
+Build the phone apps (needs Node; Android Studio for Android, Xcode for iPhone):
+```bash
+cd mobile
+npm install
+npm run sync                      # copies the chat UI from adu.py into the apps
+npx cap open android              # Android Studio -> Run, or: cd android && ./gradlew assembleDebug
+npx cap open ios                  # Xcode -> pick your Team under Signing -> Run on your iPhone
+```
+The Android build is `mobile/android/app/build/outputs/apk/debug/app-debug.apk`; copy it to the
+phone and open it to install (allow "install unknown apps" when asked).
+
+**Pairing code:** only devices with it can use ADU from the network; requests from the
+computer itself don't need it. To change it, delete `adu_pair_key.txt` and restart ADU.
+
+---
+
 ## Honest limitations
-- This controls a **computer** (Windows/Mac/Linux), not a phone. Controlling
-  Android apps needs a different stack (e.g. Tasker/ADB) — can be added later.
+- ADU controls a **computer** (Windows/Mac/Linux). The phone app sends commands to that
+  computer; it can't open apps on the phone itself.
 - Google speech-to-text needs **internet**. For fully offline voice, swap in
   `vosk` inside `core/voice.py`.
 - `open_app` uses the app's real executable/name (e.g. `chrome`, `notepad`,

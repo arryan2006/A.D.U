@@ -7,3 +7,11 @@ dist/
 .env
 adu_chats.json
 adu_chats.json.tmp
+adu_pair_key.txt
+adu_model.json
+.DS_Store
+
+# Phone app (mobile/): installed packages, generated page and build output
+mobile/node_modules/
+mobile/www/
+mobile/ios/App/build/

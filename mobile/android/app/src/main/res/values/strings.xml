@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">ADU</string>
+    <string name="title_activity_main">ADU</string>
+    <string name="package_name">com.arryan2006.adu</string>
+    <string name="custom_url_scheme">com.arryan2006.adu</string>
+</resources>

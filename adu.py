@@ -55,22 +55,32 @@ except NameError:            # pasted into a Jupyter / Kaggle notebook cell: no 
 IN_NOTEBOOK = "ipykernel" in sys.modules
 ON_KAGGLE = os.path.isdir("/kaggle/input")
 
+# Where chats, the pairing code, the trained model and .env live. Running from source it's
+# this folder; the packaged desktop app (ADU.app / ADU.exe) uses the user's app-data folder,
+# because files inside an app bundle are read-only and replaced on every update.
+if getattr(sys, "frozen", False):
+    DATA_DIR = (os.path.expanduser("~/Library/Application Support/ADU") if sys.platform == "darwin"
+                else os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ADU"))
+    os.makedirs(DATA_DIR, exist_ok=True)
+else:
+    DATA_DIR = HERE
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 1. SETTINGS
 # ═════════════════════════════════════════════════════════════════════════════
 def _load_dotenv():
-    path = os.path.join(HERE, ".env")
-    if not os.path.exists(path):
-        return
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip().removeprefix("export ").strip()
-            os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+    for path in dict.fromkeys([os.path.join(DATA_DIR, ".env"), os.path.join(HERE, ".env")]):
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().removeprefix("export ").strip()
+                os.environ.setdefault(k, v.strip().strip('"').strip("'"))
 
 
 _load_dotenv()
@@ -95,7 +105,7 @@ class config:
     GROQ_MODEL = "openai/gpt-oss-120b"
 
     # Offline trained brain (see `python adu.py train`).
-    MODEL_PATH = os.getenv("ADU_MODEL", os.path.join(HERE, "adu_model.json"))
+    MODEL_PATH = os.getenv("ADU_MODEL", os.path.join(DATA_DIR, "adu_model.json"))
     MIN_CONFIDENCE = 0.45          # below this, ask the LLM (if any) instead
 
 
@@ -1010,23 +1020,30 @@ class Voice:
 
     def listen(self):
         """Returns lowercased text, or '' if nothing understood."""
-        sr = self.sr
-        with sr.Microphone() as source:
-            self.recognizer.adjust_for_ambient_noise(source, duration=0.4)
-            print("🎙️  Listening...")
-            try:
-                audio = self.recognizer.listen(source, timeout=6, phrase_time_limit=8)
-            except sr.WaitTimeoutError:
-                return ""
+        return listen_once(self.recognizer).lower()
+
+
+def listen_once(recognizer=None):
+    """Record one phrase from the microphone and return the text ('' if nothing understood).
+    Used by voice mode and by the mic button in the desktop app's window."""
+    import speech_recognition as sr
+    recognizer = recognizer or sr.Recognizer()
+    with sr.Microphone() as source:
+        recognizer.adjust_for_ambient_noise(source, duration=0.4)
+        print("🎙️  Listening...")
         try:
-            text = self.recognizer.recognize_google(audio, language=config.LANGUAGE)
-            print(f"🗣️  You: {text}")
-            return text.lower()
-        except sr.UnknownValueError:
+            audio = recognizer.listen(source, timeout=6, phrase_time_limit=8)
+        except sr.WaitTimeoutError:
             return ""
-        except sr.RequestError:
-            print("⚠️  Google speech service unreachable (needs internet).")
-            return ""
+    try:
+        text = recognizer.recognize_google(audio, language=config.LANGUAGE)
+        print(f"🗣️  You: {text}")
+        return text
+    except sr.UnknownValueError:
+        return ""
+    except sr.RequestError:
+        print("⚠️  Google speech service unreachable (needs internet).")
+        return ""
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1078,6 +1095,84 @@ def run_voice_mode():
 # ═════════════════════════════════════════════════════════════════════════════
 # 10. WEB UI — served to your browser and phone
 # ═════════════════════════════════════════════════════════════════════════════
+# Home-screen icon for phones (assets/icon-192.png, made by packaging/make_icons.py).
+ICON_PNG_B64 = (
+    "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"
+)
+
 HTML = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -1086,9 +1181,15 @@ HTML = r"""<!doctype html>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ADU">
+<meta name="theme-color" content="#0b0c10">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
 <title>ADU</title>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
 :root{
   --bg:#0b0c10;--side:#08090c;--panel:#12141a;--panel-2:#181b23;--line:#20242e;
   --text:#e7eaf0;--muted:#8a93a6;--faint:#5b6372;
@@ -1214,6 +1315,55 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   .welcome{padding-top:8vh}
 }
 ::-webkit-scrollbar{width:10px}::-webkit-scrollbar-thumb{background:#1f232c;border-radius:10px;border:3px solid transparent;background-clip:content-box}
+
+/* ── Phone safe areas (notch / status bar in the phone app) ── */
+.side-top{padding-top:calc(16px + env(safe-area-inset-top))}
+.top{padding-top:calc(12px + env(safe-area-inset-top))}
+.side-foot{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+.foot-btn{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);
+  padding:5px 8px;border-radius:8px;white-space:nowrap}
+.foot-btn:hover{color:var(--text);background:var(--panel)}
+.foot-btn .ico{width:15px;height:15px}
+#status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ── Dialogs: "Connect phone" on the computer, "Connect" on the phone ── */
+.modal{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:20px;
+  background:rgba(4,5,8,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.modal[hidden]{display:none}
+.card{position:relative;width:100%;max-width:560px;background:var(--panel);border:1px solid var(--line);
+  border-radius:18px;padding:26px;box-shadow:0 20px 60px rgba(0,0,0,.45);animation:rise .2s ease;
+  max-height:calc(100vh - 40px);overflow:auto}
+.card h3{font-size:19px;font-weight:650;margin-bottom:4px}
+.card .sub{color:var(--muted);font-size:14px;margin-bottom:18px}
+.card .close{position:absolute;top:12px;right:12px}
+.pair-grid{display:grid;grid-template-columns:190px 1fr;gap:22px;align-items:start}
+.qr{background:#fff;border-radius:12px;padding:8px;aspect-ratio:1;display:grid;place-items:center}
+.qr svg{width:100%;height:auto;display:block}
+.qr.none{background:var(--panel-2);color:var(--faint);font-size:12.5px;text-align:center;padding:14px}
+.steps{list-style:none;display:flex;flex-direction:column;gap:14px;font-size:14px;color:#c9cfdb}
+.steps b{color:var(--text);display:block;margin-bottom:4px}
+.kv{display:flex;align-items:center;gap:8px;margin-top:6px}
+.kv span{color:var(--muted);font-size:12.5px;width:58px;flex:none}
+.kv code{font:600 15px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em;color:var(--text);
+  background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 9px;user-select:all;-webkit-user-select:all}
+.fine{font-size:12.5px;color:var(--faint);margin-top:18px}
+.conn{max-width:400px;text-align:center}
+.conn .logo{width:52px;height:52px;border-radius:15px;font-size:18px;margin:0 auto 16px}
+.field{display:block;text-align:left;margin-bottom:12px}
+.field span{display:block;font-size:12.5px;color:var(--muted);margin:0 0 5px 2px}
+.field input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:11px;padding:12px 13px;
+  color:var(--text);font:inherit;font-size:16px;outline:none}
+.field input:focus{border-color:var(--accent)}
+#cKey{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase}
+.err{color:var(--danger);font-size:13.5px;min-height:20px;margin:2px 0 8px;text-align:left}
+.primary{width:100%;padding:12px;border-radius:11px;font-weight:600;color:#fff;
+  background:linear-gradient(135deg,var(--accent),var(--accent-2))}
+.primary:disabled{opacity:.6;cursor:default}
+@media (max-width:560px){
+  .card{padding:22px 18px}
+  .pair-grid{grid-template-columns:1fr}
+  .qr{max-width:200px;margin:0 auto}
+}
 </style>
 </head>
 <body>
@@ -1228,6 +1378,9 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   <symbol id="i-mute" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5zM22 9l-6 6M16 9l6 6"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
 </svg>
 
 <aside class="side" id="side">
@@ -1238,7 +1391,8 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   <label class="search"><svg class="ico"><use href="#i-search"/></svg>
     <input id="q" type="search" placeholder="Search chats" autocomplete="off"></label>
   <nav class="chats" id="chats"></nav>
-  <div class="side-foot"><span class="dot" id="dot"></span><span id="status">Connecting…</span></div>
+  <div class="side-foot"><span class="dot" id="dot"></span><span id="status">Connecting…</span>
+    <button class="foot-btn" id="footBtn" hidden></button></div>
 </aside>
 <div class="scrim" id="scrim"></div>
 
@@ -1255,7 +1409,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
       <h2>How can I help?</h2>
       <p>Ask anything, or tell me to open apps, check the weather, or search the web.</p>
       <div class="sugs">
-        <button class="sug"><b>Open Safari</b><span>Launch an app on this computer</span></button>
+        <button class="sug"><b>Open Safari</b><span>Launch an app on your computer</span></button>
         <button class="sug"><b>Weather in Delhi</b><span>Current conditions anywhere</span></button>
         <button class="sug"><b>Top news today</b><span>Latest headlines</span></button>
         <button class="sug"><b>What is machine learning?</b><span>Quick explanations</span></button>
@@ -1270,26 +1424,88 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
       <button class="icon-btn mic" id="micBtn" title="Speak" aria-label="Speak"><svg class="ico"><use href="#i-mic"/></svg></button>
       <button class="icon-btn send" id="sendBtn" aria-label="Send" disabled><svg class="ico"><use href="#i-send"/></svg></button>
     </div>
-    <div class="hint">ADU runs on your computer and can open and close apps on it.</div>
+    <div class="hint" id="hint">ADU runs on your computer and can open and close apps on it.</div>
   </footer>
 </main>
+
+<div class="modal" id="pairModal" hidden role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+  <div class="card">
+    <button class="icon-btn close" data-close aria-label="Close"><svg class="ico"><use href="#i-x"/></svg></button>
+    <h3 id="pairTitle">Use ADU on your phone</h3>
+    <p class="sub">Keep your phone on the same Wi-Fi as this computer, with ADU running here.</p>
+    <div class="pair-grid">
+      <div class="qr" id="qr"></div>
+      <ol class="steps">
+        <li><b>With the ADU phone app</b>Open it and enter:
+          <div class="kv"><span>Address</span><code id="pAddr">…</code></div>
+          <div class="kv"><span>Code</span><code id="pKey">…</code></div></li>
+        <li><b>Without the app</b>Scan the QR code with your phone's camera. ADU opens in the browser; use
+          “Add to Home Screen” to keep it like an app.</li>
+      </ol>
+    </div>
+    <p class="fine">Commands you send from the phone run on this computer. Only devices with this code can use ADU.</p>
+  </div>
+</div>
+
+<div class="modal" id="connModal" hidden role="dialog" aria-modal="true" aria-labelledby="connTitle">
+  <form class="card conn" id="connForm" novalidate>
+    <div class="logo">AD</div>
+    <h3 id="connTitle">Connect to your computer</h3>
+    <p class="sub">On your computer, open ADU and click <b>Connect phone</b>. Enter what it shows.</p>
+    <label class="field" id="addrField"><span>Address</span>
+      <input id="cAddr" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="192.168.1.5:5050"></label>
+    <label class="field"><span>Pairing code</span>
+      <input id="cKey" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="ABCD-EFGH" maxlength="9"></label>
+    <p class="err" id="cErr" role="alert"></p>
+    <button class="primary" id="cBtn" type="submit">Connect</button>
+    <p class="fine">Your phone and computer must be on the same Wi-Fi, with ADU running on the computer.</p>
+  </form>
+</div>
 
 <script>
 const $ = id => document.getElementById(id);
 const thread=$('thread'), scroller=$('scroll'), welcome=$('welcome'), inp=$('inp'),
       sendBtn=$('sendBtn'), micBtn=$('micBtn'), spkBtn=$('spkBtn'), chatsEl=$('chats');
-let chats=[], current=null, busy=false, filter='';
-let speakerOn = (()=>{try{return localStorage.getItem('adu.spk')==='1'}catch(e){return false}})();
+let chats=[], current=null, busy=false, filter='', isLocal=false;
+const ls = {
+  get: k => { try{ return localStorage.getItem(k) || ''; }catch(e){ return ''; } },
+  set: (k, v) => { try{ v ? localStorage.setItem(k, v) : localStorage.removeItem(k); }catch(e){} },
+};
+let speakerOn = ls.get('adu.spk') === '1';
+
+// Where ADU's server is. In the browser or the desktop app it's this page's own server.
+// In the phone app (Capacitor) it's the computer you paired with, e.g. http://192.168.1.5:5050
+const CAP = window.Capacitor;
+const IN_APP = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
+let BASE = IN_APP ? ls.get('adu.base') : '';
+let KEY = ls.get('adu.key');
+{ // a pairing link (…/?k=ABCD-EFGH from the QR code) stores the code, then hides it from the address bar
+  const u = new URL(location.href), k = u.searchParams.get('k');
+  if(k){ KEY = k.trim().toUpperCase(); ls.set('adu.key', KEY); u.searchParams.delete('k');
+         history.replaceState(null, '', u.pathname + u.search + u.hash); }
+}
 
 // ── helpers ───────────────────────────────────────────
 const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const linkify = s => esc(s).replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener">$1</a>');
 const fmtTime = ts => new Date(ts*1000).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
 const icon = (id, cls='ico') => `<svg class="${cls}"><use href="#${id}"/></svg>`;
-async function api(path, opts={}){
-  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
-  if(!r.ok) throw new Error(r.status);
-  return r.json();
+class NeedsPairing extends Error {}
+async function api(path, opts={}, timeout=90000){
+  if(IN_APP && !BASE) throw new NeedsPairing('');
+  const headers = {'Content-Type':'application/json'};
+  if(KEY) headers['X-ADU-Key'] = KEY;
+  let timer;
+  const late = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), timeout); });
+  try{
+    const r = await Promise.race([fetch(BASE + path, {...opts, headers}), late]);
+    if(r.status === 401 || r.status === 429){
+      const d = await r.json().catch(() => ({}));
+      throw new NeedsPairing(r.status === 429 ? (d.error || 'Too many wrong codes. Wait a minute.') : '');
+    }
+    if(!r.ok) throw new Error(r.status);
+    return await r.json();
+  }finally{ clearTimeout(timer); }
 }
 function scrollDown(){ scroller.scrollTop = scroller.scrollHeight; }
 function setBusy(b){ busy=b; sendBtn.disabled = b || !inp.value.trim(); micBtn.disabled=b; }
@@ -1402,7 +1618,10 @@ async function send(text){
     if(d.chat_id && current.id !== d.chat_id){ current.id = d.chat_id; history.pushState(null,'','#c='+d.chat_id); }
     if(d.title) current.title = d.title;
   }catch(e){
-    reply = 'Can’t reach ADU on your computer. Make sure it’s running (python adu.py), then try again.';
+    if(e instanceof NeedsPairing){ showConnect(e.message); reply = 'Connect to your computer first, then send that again.'; }
+    else reply = IN_APP || !isLocal
+      ? 'Can’t reach ADU on your computer. Check that ADU is open there and both devices are on the same Wi-Fi.'
+      : 'Can’t reach ADU on your computer. Make sure it’s running (python adu.py), then try again.';
   }
   current.messages.push({role:'assistant', text:reply, ts:Date.now()/1000});
   renderThread(); setBusy(false); inp.focus();
@@ -1418,63 +1637,236 @@ inp.addEventListener('input', autosize);
 document.querySelectorAll('.sug').forEach(b => b.addEventListener('click', () => send(b.querySelector('b').textContent)));
 
 // ── speaker ───────────────────────────────────────────
+// Phone app: native text-to-speech plugin. Browser / desktop window: Web Speech synthesis.
+const NativeTTS = IN_APP && ((window.capacitorTextToSpeech || {}).TextToSpeech || (CAP.Plugins || {}).TextToSpeech);
 function paintSpk(){
   spkBtn.classList.toggle('on', speakerOn);
   spkBtn.innerHTML = icon(speakerOn?'i-vol':'i-mute');
   spkBtn.title = speakerOn ? 'Reading replies aloud (click to mute)' : 'Read replies aloud';
 }
+function hush(){
+  if(NativeTTS) NativeTTS.stop().catch(()=>{});
+  else window.speechSynthesis?.cancel();
+}
 spkBtn.addEventListener('click', () => {
   speakerOn=!speakerOn; paintSpk();
-  try{ localStorage.setItem('adu.spk', speakerOn?'1':'0'); }catch(e){}
-  if(!speakerOn) window.speechSynthesis?.cancel();
+  ls.set('adu.spk', speakerOn?'1':'0');
+  if(!speakerOn) hush();
 });
 function say(text, force){
-  if((!speakerOn && !force) || !window.speechSynthesis) return;
+  if(!speakerOn && !force) return;
+  if(NativeTTS){
+    NativeTTS.stop().catch(()=>{}).then(() => NativeTTS.speak({text, lang:'en-IN', rate:1.0}).catch(()=>{}));
+    return;
+  }
+  if(!window.speechSynthesis) return;
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text); u.rate=1.03;
   speechSynthesis.speak(u);
 }
 paintSpk();
 
-// ── mic (Web Speech API — best in Chrome) ─────────────
+// ── mic ───────────────────────────────────────────────
+// Desktop app: Python listens through the computer's mic (window.pywebview.api.listen).
+// Phone app: native speech-recognition plugin. Browser: Web Speech API (Chrome, Safari).
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec=null;
-if(!SpeechRec){ micBtn.title='Voice input needs Chrome'; micBtn.style.opacity=.4; }
+const NativeSR = IN_APP && ((window.capacitorSpeechRecognition || {}).SpeechRecognition || (CAP.Plugins || {}).SpeechRecognition);
+const desktopMic = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.listen);
+let listening = null, stopListening = () => {};
+function paintMic(){
+  const ok = desktopMic() || NativeSR || SpeechRec;
+  micBtn.style.opacity = ok ? '' : .4;
+  micBtn.title = ok ? 'Speak' : 'Voice input isn’t available in this browser — try Chrome';
+}
+window.addEventListener('pywebviewready', paintMic);
+paintMic();
+function recUI(on, placeholder){
+  micBtn.classList.toggle('rec', on);
+  inp.placeholder = placeholder || (on ? 'Listening…' : 'Message ADU…');
+}
+function heardNothing(msg){
+  recUI(false, msg || 'Didn’t catch that. Tap the mic and try again.');
+  setTimeout(() => { if(!listening) inp.placeholder = 'Message ADU…'; }, 3000);
+}
 micBtn.addEventListener('click', () => {
-  if(!SpeechRec){ alert('Voice input works in Chrome. Open this page in Chrome to talk to ADU.'); return; }
-  if(rec){ rec.stop(); return; }
-  rec = new SpeechRec(); rec.lang='en-IN'; rec.interimResults=true; rec.continuous=false;
-  micBtn.classList.add('rec'); inp.placeholder='Listening…';
+  if(busy) return;
+  if(listening){ stopListening(); return; }
+  if(desktopMic()) return desktopListen();
+  if(NativeSR) return nativeListen();
+  if(SpeechRec) return webListen();
+  alert('Voice input isn’t available here. Open ADU in Chrome, or use the ADU app.');
+});
+
+async function desktopListen(){
+  listening = 'desktop'; stopListening = () => {};     // Python stops by itself after a pause
+  recUI(true);
+  let res;
+  try{ res = await window.pywebview.api.listen(); }catch(e){ res = {error: String(e)}; }
+  listening = null;
+  if(res && res.text){ recUI(false); send(res.text); }
+  else if(res && res.error) heardNothing('Mic problem: ' + res.error);
+  else heardNothing();
+}
+
+async function nativeListen(){
+  const SR = NativeSR;
+  try{
+    const a = await SR.available();
+    if(!a.available){ alert('Speech recognition isn’t available on this phone.'); return; }
+    let p = await SR.checkPermissions();
+    if(p.speechRecognition !== 'granted') p = await SR.requestPermissions();
+    if(p.speechRecognition !== 'granted'){
+      alert('To talk to ADU, allow Microphone and Speech Recognition for ADU in your phone’s Settings.'); return;
+    }
+  }catch(e){ alert('Voice input failed: ' + (e.message || e)); return; }
+  let text = '', idle;
+  const finish = async () => {
+    clearTimeout(idle);
+    if(listening !== 'native') return;
+    listening = null;
+    try{ await SR.stop(); }catch(e){}
+    try{ await SR.removeAllListeners(); }catch(e){}
+    if(text.trim()){ recUI(false); send(text); } else heardNothing();
+  };
+  listening = 'native'; stopListening = finish;
+  recUI(true);
+  try{ await SR.removeAllListeners(); }catch(e){}
+  await SR.addListener('partialResults', d => {
+    const m = (d.matches || [])[0];
+    if(m){ text = m; inp.value = m; autosize(); }
+    clearTimeout(idle); idle = setTimeout(finish, 1500);   // send after a short pause
+  });
+  await SR.addListener('listeningState', d => { if(d.status === 'stopped') finish(); });
+  idle = setTimeout(finish, 8000);
+  try{ await SR.start({language:'en-IN', maxResults:1, partialResults:true, popup:false}); }
+  catch(e){ finish(); }
+}
+
+function webListen(){
+  const rec = new SpeechRec(); rec.lang='en-IN'; rec.interimResults=true; rec.continuous=false;
+  listening = 'web'; stopListening = () => rec.stop();
+  recUI(true);
   let finalText='';
   rec.onresult = e => {
     let t=''; for(const r of e.results){ t+=r[0].transcript; if(r.isFinal) finalText=t; }
     inp.value=t; autosize();
   };
   rec.onend = () => {
-    micBtn.classList.remove('rec'); inp.placeholder='Message ADU…'; rec=null;
+    listening = null; recUI(false);
     if((finalText||inp.value).trim()) send(finalText||inp.value);
   };
-  rec.onerror = () => { micBtn.classList.remove('rec'); inp.placeholder='Message ADU…'; rec=null; };
+  rec.onerror = () => { listening = null; recUI(false); };
   rec.start();
-});
+}
 
 // ── mobile sidebar ────────────────────────────────────
 function closeSide(){ document.body.classList.remove('side-open'); }
 $('menuBtn').addEventListener('click', () => document.body.classList.toggle('side-open'));
 $('scrim').addEventListener('click', closeSide);
 
+// ── pairing: "Connect phone" on the computer ──────────
+const pairModal=$('pairModal'), connModal=$('connModal'), footBtn=$('footBtn');
+function openModal(m){ m.hidden = false; }
+function closeModal(m){ m.hidden = true; }
+pairModal.addEventListener('click', e => { if(e.target === pairModal || e.target.closest('[data-close]')) closeModal(pairModal); });
+document.addEventListener('keydown', e => { if(e.key === 'Escape') closeModal(pairModal); });
+async function showPair(){
+  try{
+    const d = await api('/api/pair', {}, 8000);
+    const qr = $('qr');
+    qr.classList.toggle('none', !d.qr);
+    qr.innerHTML = d.qr || 'Install the “qrcode” package to show a QR code here.';
+    $('pAddr').textContent = d.address; $('pKey').textContent = d.key;
+    openModal(pairModal);
+  }catch(e){ alert('Couldn’t get the pairing details from ADU.'); }
+}
+
+// ── pairing: "Connect" screen on the phone ────────────
+function showConnect(msg){
+  $('addrField').hidden = !IN_APP;                 // in a phone browser the address is this page
+  if(IN_APP && !$('cAddr').value) $('cAddr').value = BASE.replace(/^http:\/\//, '');
+  $('cErr').textContent = msg || '';
+  openModal(connModal);
+  if(!('ontouchstart' in window)) setTimeout(() => (IN_APP && !$('cAddr').value ? $('cAddr') : $('cKey')).focus(), 50);
+}
+function normAddress(raw){
+  let a = raw.trim();
+  if(!a) return '';
+  if(!/^https?:\/\//i.test(a)) a = 'http://' + a;
+  const u = new URL(a);
+  return u.protocol + '//' + u.hostname + ':' + (u.port || '5050');
+}
+$('connForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  let addr = $('cAddr').value.trim(), key = $('cKey').value.trim().toUpperCase().replace(/\s+/g, '');
+  const m = addr.match(/[?&#]k=([A-Za-z0-9-]+)/);           // a whole pairing link was pasted
+  if(m){ key = key || m[1].toUpperCase(); addr = addr.replace(/[?#].*$/, ''); }
+  if(/^[A-Z0-9]{8}$/.test(key)) key = key.slice(0, 4) + '-' + key.slice(4);
+  let base = '';
+  if(IN_APP){
+    try{ base = normAddress(addr); }catch(err){ base = ''; }
+    if(!base){ $('cErr').textContent = 'Enter the address shown on your computer, like 192.168.1.5:5050.'; return; }
+  }
+  if(!key){ $('cErr').textContent = 'Enter the pairing code shown on your computer.'; return; }
+  const btn = $('cBtn'), oldBase = BASE, oldKey = KEY;
+  btn.disabled = true; btn.textContent = 'Connecting…'; $('cErr').textContent = '';
+  BASE = base; KEY = key;
+  try{
+    await api('/health', {}, 8000);
+    if(IN_APP) ls.set('adu.base', BASE);
+    ls.set('adu.key', KEY);
+    closeModal(connModal);
+    $('cKey').value = '';
+    await checkHealth(); loadChats();
+  }catch(err){
+    BASE = oldBase; KEY = oldKey;
+    $('cErr').textContent = err instanceof NeedsPairing
+      ? (err.message || 'That code isn’t right. Check the code on your computer.')
+      : 'Can’t reach ' + (base.replace(/^http:\/\//, '') || 'ADU') + '. Check the address, that ADU is open on the computer, and that both are on the same Wi-Fi.';
+  }finally{ btn.disabled = false; btn.textContent = 'Connect'; }
+});
+
 // ── status ────────────────────────────────────────────
-(async () => {
+function setFoot(label, iconId, onClick){
+  footBtn.hidden = !label;
+  footBtn.innerHTML = label ? icon(iconId) + label : '';
+  footBtn.onclick = onClick || null;
+}
+async function checkHealth(){
   const dot=$('dot'), st=$('status');
   try{
-    const d = await api('/health');
+    const d = await api('/health', {}, 8000);
+    isLocal = !!d.local;
     dot.className = 'dot ' + (d.key_set ? 'ok' : 'warn');
-    st.textContent = d.brain || (d.key_set ? 'Online' : 'Basic mode');
-  }catch(e){ dot.className='dot err'; st.textContent='ADU not reachable'; }
-})();
+    st.textContent = isLocal ? (d.brain || 'Online') : `${d.computer || 'Computer'} · ${d.brain || 'Online'}`;
+    st.title = isLocal ? '' : 'Connected to ' + (d.computer || 'your computer');
+    $('hint').textContent = isLocal ? 'ADU runs on your computer and can open and close apps on it.'
+                                    : `Commands run on ${d.computer || 'your computer'}. ADU can open and close apps there.`;
+    if(isLocal) setFoot('Connect phone', 'i-phone', showPair);
+    else if(IN_APP) setFoot('Change', 'i-link', () => { closeSide(); showConnect(''); });
+    else setFoot('', '');
+    return true;
+  }catch(e){
+    if(e instanceof NeedsPairing){
+      dot.className = 'dot warn'; st.textContent = 'Not connected';
+      showConnect(e.message);
+    }else{
+      dot.className = 'dot err';
+      st.textContent = IN_APP ? 'Can’t reach your computer' : 'ADU not reachable';
+      if(IN_APP) showConnect('Can’t reach ' + BASE.replace(/^http:\/\//, '') + '. Is ADU open on your computer, on the same Wi-Fi?');
+    }
+    if(IN_APP) setFoot('Connect', 'i-link', () => { closeSide(); showConnect(''); });
+    return false;
+  }
+}
 
-loadChats(); renderThread(); inp.focus();
-{ const m = location.hash.match(/^#c=(\w+)/); if(m) openChat(m[1]); }
+(async () => {
+  const ok = await checkHealth();
+  if(ok) loadChats();
+  renderThread();
+  if(!('ontouchstart' in window)) inp.focus();
+  const m = location.hash.match(/^#c=(\w+)/); if(ok && m) openChat(m[1]);
+})();
 </script>
 </body>
 </html>"""
@@ -1491,19 +1883,107 @@ def _local_ip():
         return "127.0.0.1"
 
 
-def run_server():
+def pair_key():
+    """The pairing code phones must send. Created once, kept in DATA_DIR/adu_pair_key.txt.
+    Delete that file (or set ADU_PAIR_KEY) to change it; paired phones then need the new code."""
+    env = os.environ.get("ADU_PAIR_KEY", "").strip().upper()
+    if env:
+        return env
+    path = os.path.join(DATA_DIR, "adu_pair_key.txt")
+    try:
+        with open(path) as f:
+            key = f.read().strip().upper()
+    except OSError:
+        key = ""
+    if not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", key):
+        import secrets
+        abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"          # no 0/O or 1/I to misread
+        key = "-".join("".join(secrets.choice(abc) for _ in range(4)) for _ in range(2))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key + "\n")
+    return key
+
+
+def _qr_svg(text):
+    try:
+        import qrcode
+        import qrcode.image.svg
+    except ImportError:
+        return None
+    img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathFillImage, box_size=10, border=2)
+    import io
+    buf = io.BytesIO()
+    img.save(buf)
+    return buf.getvalue().decode()
+
+
+def create_app(port):
+    """The web app: chat UI + JSON API. Requests from this computer are trusted; anything
+    from another device (your phone) must send the pairing code in the X-ADU-Key header."""
+    import hmac
+    import time
     from flask import Flask, request, jsonify
     app = Flask(__name__)
+    key = pair_key()
+    store = ChatStore(os.path.join(DATA_DIR, "adu_chats.json"))
+    failures = {}                                   # ip -> times of recent wrong codes
+    open_paths = {"/", "/manifest.webmanifest", "/icon.png"}
+
+    def is_local():
+        # Also check the Host header, so a web page can't reach us through DNS rebinding.
+        host = request.host.rsplit(":", 1)[0].strip("[]").lower()
+        return request.remote_addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and \
+            host in ("localhost", "127.0.0.1", "::1")
+
+    @app.before_request
+    def require_pairing():
+        if request.path in open_paths or is_local():
+            return None
+        ip, now = request.remote_addr, time.time()
+        recent = [t for t in failures.get(ip, []) if now - t < 60]
+        if len(recent) >= 10:
+            failures[ip] = recent
+            return jsonify(error="Too many wrong codes. Wait a minute."), 429
+        given = (request.headers.get("X-ADU-Key") or "").strip().upper()
+        if given and hmac.compare_digest(given.encode(), key.encode()):
+            failures.pop(ip, None)
+            return None
+        if given:
+            failures[ip] = recent + [now]
+        return jsonify(error="pairing code required"), 401
 
     @app.route("/")
     def index():
-        return HTML, 200, {"Content-Type": "text/html; charset=utf-8"}
+        return HTML, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache"}
 
-    store = ChatStore(os.path.join(HERE, "adu_chats.json"))
+    @app.route("/icon.png")
+    def icon():
+        import base64
+        return base64.b64decode(ICON_PNG_B64), 200, {"Content-Type": "image/png",
+                                                     "Cache-Control": "max-age=86400"}
+
+    @app.route("/manifest.webmanifest")
+    def manifest():
+        return jsonify(name=config.ASSISTANT_NAME, short_name=config.ASSISTANT_NAME, start_url="./",
+                       display="standalone", background_color="#0b0c10", theme_color="#0b0c10",
+                       icons=[{"src": "icon.png", "sizes": "192x192", "type": "image/png",
+                               "purpose": "any maskable"}])
+
+    @app.route("/api/pair")
+    def pair():
+        # Only shown on this computer: it hands out the code.
+        if not is_local():
+            return jsonify(error="only available on the computer running ADU"), 403
+        address = f"{_local_ip()}:{port}"
+        link = f"http://{address}/?k={key}"
+        return jsonify(address=address, key=key, link=link, qr=_qr_svg(link))
 
     @app.route("/health")
     def health():
-        return jsonify(ok=True, key_set=bool(llm_ready() or offline_brain()), brain=brain_summary())
+        return jsonify(ok=True, key_set=bool(llm_ready() or offline_brain()), brain=brain_summary(),
+                       name=config.ASSISTANT_NAME, computer=socket.gethostname().split(".")[0],
+                       local=is_local())
 
     @app.route("/api/chats")
     def list_chats():
@@ -1533,15 +2013,47 @@ def run_server():
         store.add(cid, "assistant", reply)
         return jsonify(reply=reply, chat_id=cid, title=store.get(cid)["title"])
 
+    return app
+
+
+def _port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
+
+def _adu_running(port):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://localhost:{port}/health", timeout=1.5) as r:
+            return json.load(r).get("ok") is True
+    except Exception:
+        return False
+
+
+def start_server_thread(port):
+    """Serve the app in a background thread (used by the desktop app). Returns the server."""
+    from werkzeug.serving import make_server
+    srv = make_server("0.0.0.0", port, create_app(port), threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def run_server(open_browser=True):
     ip, port = _local_ip(), config.PORT
+    app = create_app(port)
     _startup_notice()
-    print("\n" + "=" * 46)
+    print("\n" + "=" * 52)
     print(f"  {config.ASSISTANT_NAME} is running!")
-    print(f"  Desktop : http://localhost:{port}")
-    print(f"  Mobile  : http://{ip}:{port}")
-    print("  (both devices must be on the same WiFi)")
-    print("=" * 46 + "\n")
-    threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{port}")).start()
+    print(f"  This computer : http://localhost:{port}")
+    print(f"  Your phone    : ADU app, or http://{ip}:{port}")
+    print(f"  Pairing code  : {pair_key()}   (phone + computer on the same Wi-Fi)")
+    print("=" * 52 + "\n")
+    if open_browser and not os.environ.get("ADU_NO_BROWSER"):
+        threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{port}")).start()
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
@@ -1965,7 +2477,47 @@ class ADUApp:
 
 
 
+class _DesktopBridge:
+    """Python functions the page can call inside the desktop window (window.pywebview.api)."""
+
+    def listen(self):
+        # The native web view has no speech recognition, so the mic uses Python's.
+        try:
+            return {"text": listen_once()}
+        except Exception as e:
+            return {"error": str(e)}
+
+
 def run_desktop():
+    """The desktop app: ADU's chat UI in its own native window (no browser needed).
+    The server keeps running inside the app, so your phone can connect while it's open."""
+    try:
+        import webview
+    except ImportError:
+        print("[ADU] pywebview isn't installed (pip install pywebview) - opening the classic window.")
+        return run_classic_desktop()
+
+    import time
+    port = config.PORT
+    if _adu_running(port):
+        print(f"[ADU] Using the ADU already running on port {port}.")
+    else:
+        if not _port_free(port):
+            raise SystemExit(f"Port {port} is in use by another program. Set ADU_PORT to another port.")
+        _startup_notice()
+        start_server_thread(port)
+        for _ in range(50):
+            if _adu_running(port):
+                break
+            time.sleep(0.1)
+    print(f"[ADU] Phone pairing code: {pair_key()}  ({_local_ip()}:{port})")
+    webview.create_window(config.ASSISTANT_NAME, f"http://localhost:{port}/", js_api=_DesktopBridge(),
+                          width=1180, height=780, min_size=(420, 560), background_color="#0b0c10",
+                          text_select=True)
+    webview.start()
+
+
+def run_classic_desktop():
     if tk is None:
         raise SystemExit("tkinter isn't available in this Python.")
     _startup_notice()
@@ -1984,7 +2536,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="adu.py", description="ADU home assistant (single file).")
     sub = p.add_subparsers(dest="mode")
     sub.add_parser("web", help="web UI for browser + phone (default)")
-    sub.add_parser("desktop", help="desktop window")
+    sub.add_parser("desktop", help="desktop app: chat UI in a native window (needs pywebview)")
+    sub.add_parser("classic", help="the older tkinter desktop window")
+    ex = sub.add_parser("export-web", help="write the chat UI as a static page (for the phone app)")
+    ex.add_argument("out", help="folder to write index.html into, e.g. mobile/www")
     sub.add_parser("voice", help="voice loop in the terminal")
     sub.add_parser("text", help="type commands in the terminal")
 
@@ -2014,7 +2569,8 @@ def main(argv=None):
     if argv is None and IN_NOTEBOOK:
         argv = []
     args, _ = p.parse_known_args(argv)
-    mode = args.mode or ("datasets" if IN_NOTEBOOK and ON_KAGGLE else "help" if IN_NOTEBOOK else "web")
+    mode = args.mode or ("datasets" if IN_NOTEBOOK and ON_KAGGLE else "help" if IN_NOTEBOOK
+                         else "desktop" if getattr(sys, "frozen", False) else "web")
     if mode == "help":
         p.print_help()
         print('\nIn a notebook, call e.g.  main(["train", "--data", "/path/to/dataset"])')
@@ -2033,6 +2589,13 @@ def main(argv=None):
             print("\nBye!")
     elif mode == "desktop":
         run_desktop()
+    elif mode == "classic":
+        run_classic_desktop()
+    elif mode == "export-web":
+        os.makedirs(args.out, exist_ok=True)
+        with open(os.path.join(args.out, "index.html"), "w", encoding="utf-8") as f:
+            f.write(HTML)
+        print("Wrote", os.path.join(args.out, "index.html"))
     else:
         run_server()
 

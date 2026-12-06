@@ -1,0 +1,20 @@
+{
+  "appId": "com.arryan2006.adu",
+  "appName": "ADU",
+  "webDir": "www",
+  "backgroundColor": "#0b0c10",
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    },
+    "SystemBars": {
+      "style": "DARK"
+    }
+  },
+  "ios": {
+    "contentInset": "never"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}
