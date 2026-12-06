@@ -121,7 +121,7 @@ def open_app(name):
         return "Which app?"
     try:
         if SYSTEM == "Windows":
-            subprocess.Popen(f'start "" "{name}"', shell=True)
+            os.startfile(name)            # ShellExecute: finds 'chrome', 'notepad'... with no shell to inject into
         elif SYSTEM == "Darwin":
             subprocess.Popen(["open", "-a", name])
         else:
@@ -134,10 +134,12 @@ def open_app(name):
 def close_app(name):
     import psutil
     name = name.strip().lower()
-    killed = 0
+    if len(name) < 3:
+        return "Tell me the app's name, like 'close chrome'."
+    killed, me = 0, os.getpid()
     for proc in psutil.process_iter(["name"]):
         pname = (proc.info.get("name") or "").lower()
-        if name and name in pname:
+        if proc.pid != me and name in pname:
             try:
                 proc.terminate()
                 killed += 1
@@ -569,17 +571,45 @@ def llm_ready():
     return config.USE_LLM and bool(config.LLM_KEY)
 
 
+def save_llm_key(key):
+    """Store a Groq (gsk_...) or Gemini key in DATA_DIR/.env and switch to it right away.
+    Lets the packaged app (e.g. ADU.exe on a new PC) go online without editing files."""
+    key = key.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", key):
+        raise ValueError("That doesn't look like an API key.")
+    name = "GROQ_API_KEY" if key.startswith("gsk_") else "GEMINI_API_KEY"
+    path = os.path.join(DATA_DIR, ".env")
+    try:
+        with open(path) as f:
+            lines = [l for l in f.read().splitlines()
+                     if not re.match(r"\s*(export\s+)?(GROQ_API_KEY|GEMINI_API_KEY)\s*=", l)]
+    except OSError:
+        lines = []
+    lines.append(f"{name}={key}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    if name == "GROQ_API_KEY":
+        config.GROQ_API_KEY, config.LLM_PROVIDER = key, "groq"
+    else:
+        config.GEMINI_API_KEY, config.GROQ_API_KEY, config.LLM_PROVIDER = key, "", "gemini"
+    config.LLM_KEY = key
+    return config.LLM_PROVIDER
+
+
 def brain_summary():
     parts = (["trained model"] if offline_brain() else []) + \
             ([f"{config.LLM_PROVIDER.capitalize()}"] if llm_ready() else [])
     return " + ".join(parts) if parts else "Basic mode"
 
 
-def handle(command, history=None):
-    """Offline model first (fast, private); LLM when unsure; keywords as last resort."""
+def handle(command, history=None, mode="online"):
+    """Offline model first (fast, private); LLM when unsure; keywords as last resort.
+    mode="offline" never calls the internet LLM: only the trained model and keyword rules."""
     command = command.strip()
     if not command:
         return ""
+    online = mode != "offline" and llm_ready()
     model = offline_brain()
     if model:
         label, conf = model.predict(command)
@@ -587,66 +617,226 @@ def handle(command, history=None):
         if conf >= config.MIN_CONFIDENCE:
             if label in SKILL_INTENTS:
                 return _run_skill(label, command)
-            if model.responses.get(label) and not llm_ready():
+            if model.responses.get(label) and not online:
                 return random.choice(model.responses[label])
             if model.responses.get(label) and conf >= 0.8:
                 return random.choice(model.responses[label])
-    if llm_ready():
-        return llm_agent(command, history)
+    if online:
+        try:
+            return llm_agent(command, history)
+        except Exception as e:                 # no internet, bad key, service down
+            print(f"[ADU] Online brain failed ({e.__class__.__name__}: {e}); using the offline brain.")
+            reply = rule_based(command)
+            if reply.startswith("Basic mode"):
+                return ("I can't reach the internet right now. Check the computer's connection, "
+                        "or switch to Offline mode in the sidebar.")
+            return reply
     return rule_based(command)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# 6b. CHAT HISTORY — saved on this computer in adu_chats.json
+# 6b. USERS + CHAT HISTORY — a SQLite database on this computer (adu.db)
 # ═════════════════════════════════════════════════════════════════════════════
-class ChatStore:
+class SignInError(ValueError):
+    pass
+
+
+def normalize_phone(raw):
+    """'+91 98765-43210' -> '+919876543210'. Raises SignInError if it isn't a phone number."""
+    raw = (raw or "").strip()
+    digits = re.sub(r"\D", "", raw)
+    if not 10 <= len(digits) <= 15:
+        raise SignInError("Enter a phone number with 10 to 15 digits.")
+    return ("+" if raw.startswith("+") else "") + digits
+
+
+def normalize_name(raw):
+    name = re.sub(r"\s+", " ", (raw or "").strip())
+    if not 1 <= len(name) <= 60:
+        raise SignInError("Enter your name (up to 60 characters).")
+    return name
+
+
+class UserDB:
+    """Everything personal ADU stores: users, sign-in sessions, and each user's chats.
+
+    users     id, name, phone (unique), mode ('online'|'offline'|NULL), created, last_login
+    sessions  token -> user_id (a random 43-char token the app keeps after sign-in)
+    chats     id, user_id, title, created, updated
+    messages  chat_id, role ('user'|'assistant'), text, ts
+
+    Every chat query is filtered by user_id, so one user can never list, open,
+    continue or delete another user's chats.
+    """
+    SESSION_DAYS = 90
+
     def __init__(self, path):
+        import sqlite3
         self.path = path
+        new = not os.path.exists(path)
         self.lock = threading.Lock()
-        try:
-            with open(path, encoding="utf-8") as f:
-                self.chats = json.load(f)
-        except (OSError, ValueError):
-            self.chats = {}
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        if new:
+            try:
+                os.chmod(path, 0o600)              # phone numbers and chats: owner-only file
+            except OSError:
+                pass
+        with self.lock, self.db:
+            self.db.executescript("""
+                PRAGMA journal_mode = WAL;
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    phone TEXT NOT NULL UNIQUE,
+                    mode TEXT CHECK (mode IN ('online', 'offline')),
+                    created REAL NOT NULL,
+                    last_login REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created REAL NOT NULL,
+                    last_seen REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS chats (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    created REAL NOT NULL,
+                    updated REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS chats_by_user ON chats(user_id, updated);
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    ts REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat_id, id);
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            """)
 
-    def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.chats, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.path)
+    # ── users & sessions ──────────────────────────────────
+    @staticmethod
+    def _user(row):
+        return {"id": row["id"], "name": row["name"], "phone": row["phone"], "mode": row["mode"]}
 
-    def list(self):
+    def sign_in(self, name, phone):
+        """New phone number: creates the account. Known number: the name must match.
+        Returns (token, user, created)."""
+        import secrets
+        import time
+        name, phone = normalize_name(name), normalize_phone(phone)
+        now = time.time()
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
+            created = row is None
+            if created:
+                cur = self.db.execute("INSERT INTO users (name, phone, created, last_login) VALUES (?,?,?,?)",
+                                      (name, phone, now, now))
+                row = self.db.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+            elif row["name"].casefold() != name.casefold():
+                raise SignInError("This number is already registered under a different name.")
+            else:
+                self.db.execute("UPDATE users SET last_login = ? WHERE id = ?", (now, row["id"]))
+            token = secrets.token_urlsafe(32)
+            self.db.execute("INSERT INTO sessions (token, user_id, created, last_seen) VALUES (?,?,?,?)",
+                            (token, row["id"], now, now))
+            self.db.execute("DELETE FROM sessions WHERE last_seen < ?", (now - self.SESSION_DAYS * 86400,))
+        return token, self._user(row), created
+
+    def user_for_token(self, token):
+        import time
+        if not token:
+            return None
+        now = time.time()
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id "
+                "WHERE s.token = ? AND s.last_seen >= ?", (token, now - self.SESSION_DAYS * 86400)).fetchone()
+            if row:
+                self.db.execute("UPDATE sessions SET last_seen = ? WHERE token = ?", (now, token))
+        return self._user(row) if row else None
+
+    def sign_out(self, token):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+
+    def set_mode(self, user_id, mode):
+        if mode not in ("online", "offline"):
+            raise SignInError("Mode must be 'online' or 'offline'.")
+        with self.lock, self.db:
+            self.db.execute("UPDATE users SET mode = ? WHERE id = ?", (mode, user_id))
+
+    # ── chats (always scoped to one user) ─────────────────
+    def list(self, user_id):
         with self.lock:
-            rows = [{"id": cid, "title": c["title"], "updated": c["updated"],
-                     "count": len(c["messages"])} for cid, c in self.chats.items()]
-        return sorted(rows, key=lambda r: r["updated"], reverse=True)
+            rows = self.db.execute(
+                "SELECT c.id, c.title, c.updated, COUNT(m.id) AS count FROM chats c "
+                "LEFT JOIN messages m ON m.chat_id = c.id WHERE c.user_id = ? "
+                "GROUP BY c.id ORDER BY c.updated DESC", (user_id,)).fetchall()
+        return [dict(r) for r in rows]
 
-    def get(self, cid):
+    def get(self, user_id, cid):
         with self.lock:
-            c = self.chats.get(cid)
-            return dict(c, id=cid, messages=list(c["messages"])) if c else None
+            c = self.db.execute("SELECT * FROM chats WHERE id = ? AND user_id = ?", (cid, user_id)).fetchone()
+            if not c:
+                return None
+            msgs = self.db.execute("SELECT role, text, ts FROM messages WHERE chat_id = ? ORDER BY id",
+                                   (cid,)).fetchall()
+        return {"id": c["id"], "title": c["title"], "created": c["created"], "updated": c["updated"],
+                "messages": [dict(m) for m in msgs]}
 
-    def add(self, cid, role, text):
-        """Append a message; creates the chat when cid is None. Returns the chat id."""
+    def add(self, user_id, cid, role, text, ts=None):
+        """Append a message to one of this user's chats; creates a chat when cid is None
+        (or isn't theirs). Returns the chat id."""
         import time
         import uuid
-        now = time.time()
-        with self.lock:
-            if not cid or cid not in self.chats:
+        now = ts or time.time()
+        with self.lock, self.db:
+            owned = cid and self.db.execute("SELECT 1 FROM chats WHERE id = ? AND user_id = ?",
+                                            (cid, user_id)).fetchone()
+            if not owned:
                 cid = uuid.uuid4().hex[:12]
                 title = re.sub(r"\s+", " ", text).strip()
-                self.chats[cid] = {"title": title[:60] + ("…" if len(title) > 60 else ""),
-                                   "created": now, "updated": now, "messages": []}
-            c = self.chats[cid]
-            c["messages"].append({"role": role, "text": text, "ts": now})
-            c["updated"] = now
-            self._save()
+                self.db.execute("INSERT INTO chats (id, user_id, title, created, updated) VALUES (?,?,?,?,?)",
+                                (cid, user_id, title[:60] + ("…" if len(title) > 60 else ""), now, now))
+            self.db.execute("INSERT INTO messages (chat_id, role, text, ts) VALUES (?,?,?,?)",
+                            (cid, role, text, now))
+            self.db.execute("UPDATE chats SET updated = ? WHERE id = ?", (now, cid))
         return cid
 
-    def delete(self, cid):
+    def delete(self, user_id, cid):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM chats WHERE id = ? AND user_id = ?", (cid, user_id))
+
+    # ── one-time import of the old shared adu_chats.json ──
+    def import_legacy(self, user_id, json_path):
+        """Moves chats saved before sign-in existed into this user's account (once).
+        Called only for a sign-in on the computer itself, so a phone can't claim them."""
+        if not os.path.exists(json_path):
+            return 0
         with self.lock:
-            if self.chats.pop(cid, None) is not None:
-                self._save()
+            done = self.db.execute("SELECT 1 FROM meta WHERE key = 'legacy_import'").fetchone()
+        if done:
+            return 0
+        try:
+            with open(json_path, encoding="utf-8") as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            old = {}
+        n = 0
+        with self.lock, self.db:
+            for cid, c in old.items():
+                if self.db.execute("SELECT 1 FROM chats WHERE id = ?", (cid,)).fetchone():
+                    continue
+                self.db.execute("INSERT INTO chats (id, user_id, title, created, updated) VALUES (?,?,?,?,?)",
+                                (cid, user_id, c.get("title", "Chat"), c.get("created", 0), c.get("updated", 0)))
+                self.db.executemany("INSERT INTO messages (chat_id, role, text, ts) VALUES (?,?,?,?)",
+                                    [(cid, m["role"], m["text"], m.get("ts", 0)) for m in c.get("messages", [])])
+                n += 1
+            self.db.execute("INSERT INTO meta (key, value) VALUES ('legacy_import', ?)", (str(user_id),))
+        os.replace(json_path, json_path + ".imported")
+        return n
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1320,11 +1510,23 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .side-top{padding-top:calc(16px + env(safe-area-inset-top))}
 .top{padding-top:calc(12px + env(safe-area-inset-top))}
 .side-foot{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
-.foot-btn{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);
-  padding:5px 8px;border-radius:8px;white-space:nowrap}
-.foot-btn:hover{color:var(--text);background:var(--panel)}
-.foot-btn .ico{width:15px;height:15px}
+.phone-btn{margin:0 12px 10px;display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;
+  font-size:13.5px;color:var(--muted);transition:background .15s,color .15s}
+.phone-btn:hover{background:var(--panel);color:var(--text)}
+.phone-btn .ico{width:16px;height:16px}
+.me{display:flex;align-items:center;gap:10px;flex:1;min-width:0}
+.me-av{width:32px;height:32px;border-radius:50%;flex:none;display:grid;place-items:center;font-weight:650;
+  font-size:13px;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent-2))}
+.me-txt{min-width:0;display:flex;flex-direction:column;line-height:1.3}
+.me-txt b{font-size:13.5px;color:var(--text);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me-txt .st{display:flex;align-items:center;gap:6px;min-width:0}
 #status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mode-pill{font-size:12px;font-weight:600;padding:4px 9px;border-radius:999px;border:1px solid var(--line);
+  color:var(--muted);white-space:nowrap}
+.mode-pill:hover{color:var(--text);border-color:#34405a}
+.mode-pill.online{color:var(--ok);border-color:rgba(63,207,142,.35)}
+.mode-pill.offline{color:var(--warn);border-color:rgba(245,165,36,.35)}
+.side-foot .icon-btn{width:32px;height:32px}
 
 /* ── Dialogs: "Connect phone" on the computer, "Connect" on the phone ── */
 .modal{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:20px;
@@ -1359,6 +1561,20 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .primary{width:100%;padding:12px;border-radius:11px;font-weight:600;color:#fff;
   background:linear-gradient(135deg,var(--accent),var(--accent-2))}
 .primary:disabled{opacity:.6;cursor:default}
+.modes{display:grid;gap:10px;text-align:left;margin-top:4px}
+.mode-opt{display:flex;gap:14px;align-items:flex-start;padding:14px;border-radius:14px;border:1px solid var(--line);
+  background:var(--bg);text-align:left;transition:border-color .15s,background .15s}
+.mode-opt:hover{border-color:#34405a;background:var(--panel-2)}
+.mode-opt.sel{border-color:var(--accent);background:rgba(91,141,239,.08)}
+.mode-opt .mi{width:38px;height:38px;border-radius:11px;flex:none;display:grid;place-items:center}
+.mode-opt .mi .ico{width:20px;height:20px}
+.mode-opt.on .mi{background:rgba(63,207,142,.12);color:var(--ok)}
+.mode-opt.off .mi{background:rgba(245,165,36,.12);color:var(--warn)}
+.mode-opt b{display:block;font-size:15px;margin-bottom:2px;color:var(--text)}
+#onlineName{display:inline;color:var(--text)}
+.mode-opt span{display:block;font-size:13.5px;color:var(--muted)}
+.keyform{margin-top:18px;text-align:left}
+.mode-opt em{display:block;font-style:normal;font-size:12.5px;color:var(--warn);margin-top:6px}
 @media (max-width:560px){
   .card{padding:22px 18px}
   .pair-grid{grid-template-columns:1fr}
@@ -1380,6 +1596,9 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 2v4M14 2v4M10 18v4M14 18v4M2 10h4M2 14h4M18 10h4M18 14h4"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
 </svg>
 
@@ -1391,8 +1610,16 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   <label class="search"><svg class="ico"><use href="#i-search"/></svg>
     <input id="q" type="search" placeholder="Search chats" autocomplete="off"></label>
   <nav class="chats" id="chats"></nav>
-  <div class="side-foot"><span class="dot" id="dot"></span><span id="status">Connecting…</span>
-    <button class="foot-btn" id="footBtn" hidden></button></div>
+  <button class="phone-btn" id="phoneBtn" hidden><svg class="ico"><use href="#i-phone"/></svg>Connect phone</button>
+  <div class="side-foot">
+    <div class="me">
+      <span class="me-av" id="meAv">?</span>
+      <div class="me-txt"><b id="meName">Not signed in</b>
+        <span class="st"><span class="dot" id="dot"></span><span id="status">Connecting…</span></span></div>
+    </div>
+    <button class="mode-pill" id="modeBtn" hidden title="Switch between Online and Offline"></button>
+    <button class="icon-btn" id="outBtn" hidden title="Sign out" aria-label="Sign out"><svg class="ico"><use href="#i-out"/></svg></button>
+  </div>
 </aside>
 <div class="scrim" id="scrim"></div>
 
@@ -1436,37 +1663,65 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
     <div class="pair-grid">
       <div class="qr" id="qr"></div>
       <ol class="steps">
-        <li><b>With the ADU phone app</b>Open it and enter:
-          <div class="kv"><span>Address</span><code id="pAddr">…</code></div>
-          <div class="kv"><span>Code</span><code id="pKey">…</code></div></li>
+        <li><b>With the ADU phone app</b>Open it, enter this address, then sign in with your name and phone number:
+          <div class="kv"><span>Address</span><code id="pAddr">…</code></div></li>
         <li><b>Without the app</b>Scan the QR code with your phone's camera. ADU opens in the browser; use
           “Add to Home Screen” to keep it like an app.</li>
       </ol>
     </div>
-    <p class="fine">Commands you send from the phone run on this computer. Only devices with this code can use ADU.</p>
+    <p class="fine">Commands you send from the phone run on this computer. Each person's chats are private to their account.</p>
   </div>
 </div>
 
-<div class="modal" id="connModal" hidden role="dialog" aria-modal="true" aria-labelledby="connTitle">
-  <form class="card conn" id="connForm" novalidate>
+<div class="modal" id="signModal" hidden role="dialog" aria-modal="true" aria-labelledby="signTitle">
+  <form class="card conn" id="signForm" novalidate>
     <div class="logo">AD</div>
-    <h3 id="connTitle">Connect to your computer</h3>
-    <p class="sub">On your computer, open ADU and click <b>Connect phone</b>. Enter what it shows.</p>
-    <label class="field" id="addrField"><span>Address</span>
-      <input id="cAddr" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="192.168.1.5:5050"></label>
-    <label class="field"><span>Pairing code</span>
-      <input id="cKey" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="ABCD-EFGH" maxlength="9"></label>
-    <p class="err" id="cErr" role="alert"></p>
-    <button class="primary" id="cBtn" type="submit">Connect</button>
-    <p class="fine">Your phone and computer must be on the same Wi-Fi, with ADU running on the computer.</p>
+    <h3 id="signTitle">Sign in to ADU</h3>
+    <p class="sub">New here? Signing in with your number creates your account. Your chats are only visible to you.</p>
+    <label class="field" id="addrField"><span>Computer address</span>
+      <input id="sAddr" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="192.168.1.5:5050"></label>
+    <label class="field"><span>Name</span>
+      <input id="sName" autocomplete="name" autocapitalize="words" maxlength="60" placeholder="Your name"></label>
+    <label class="field"><span>Phone number</span>
+      <input id="sPhone" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" placeholder="+91 98765 43210"></label>
+    <p class="err" id="sErr" role="alert"></p>
+    <button class="primary" id="sBtn" type="submit">Continue</button>
+    <p class="fine" id="sFine">Your name and number are saved only on the computer running ADU.</p>
   </form>
+</div>
+
+<div class="modal" id="modeModal" hidden role="dialog" aria-modal="true" aria-labelledby="modeTitle">
+  <div class="card conn">
+    <button class="icon-btn close" data-close id="modeClose" aria-label="Close"><svg class="ico"><use href="#i-x"/></svg></button>
+    <h3 id="modeTitle">How should ADU work for you?</h3>
+    <p class="sub">You can change this any time from the bottom of the sidebar.</p>
+    <div class="modes">
+      <button class="mode-opt on" data-mode="online">
+        <span class="mi"><svg class="ico"><use href="#i-globe"/></svg></span>
+        <span><b>Connect to the internet</b><span>Smartest answers, using <span id="onlineName">an online AI</span>. The computer running ADU needs internet.</span>
+          <em id="onlineNote" hidden>No API key on the computer yet, so ADU will fall back to basic commands.</em></span>
+      </button>
+      <button class="mode-opt off" data-mode="offline">
+        <span class="mi"><svg class="ico"><use href="#i-chip"/></svg></span>
+        <span><b>Run the offline assistant</b><span>Uses only ADU's own trained model on your computer. Works without internet; understands fewer things.</span>
+          <em id="offlineNote" hidden>No trained model yet: only basic commands like “open Safari”, time and date.</em></span>
+      </button>
+    </div>
+    <form id="keyForm" class="keyform" hidden novalidate>
+      <label class="field"><span>To go online, paste a Groq or Gemini API key</span>
+        <input id="kIn" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="gsk_…  or  AIza…"></label>
+      <p class="err" id="kErr" role="alert"></p>
+      <button class="primary" id="kBtn" type="submit">Save key</button>
+      <p class="fine">Free keys: console.groq.com/keys or aistudio.google.com/apikey. Saved only on this computer.</p>
+    </form>
+  </div>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
 const thread=$('thread'), scroller=$('scroll'), welcome=$('welcome'), inp=$('inp'),
       sendBtn=$('sendBtn'), micBtn=$('micBtn'), spkBtn=$('spkBtn'), chatsEl=$('chats');
-let chats=[], current=null, busy=false, filter='', isLocal=false;
+let chats=[], current=null, busy=false, filter='';
 const ls = {
   get: k => { try{ return localStorage.getItem(k) || ''; }catch(e){ return ''; } },
   set: (k, v) => { try{ v ? localStorage.setItem(k, v) : localStorage.removeItem(k); }catch(e){} },
@@ -1474,36 +1729,33 @@ const ls = {
 let speakerOn = ls.get('adu.spk') === '1';
 
 // Where ADU's server is. In the browser or the desktop app it's this page's own server.
-// In the phone app (Capacitor) it's the computer you paired with, e.g. http://192.168.1.5:5050
+// In the phone app (Capacitor) it's the computer you entered, e.g. http://192.168.1.5:5050
 const CAP = window.Capacitor;
 const IN_APP = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
 let BASE = IN_APP ? ls.get('adu.base') : '';
-let KEY = ls.get('adu.key');
-{ // a pairing link (…/?k=ABCD-EFGH from the QR code) stores the code, then hides it from the address bar
-  const u = new URL(location.href), k = u.searchParams.get('k');
-  if(k){ KEY = k.trim().toUpperCase(); ls.set('adu.key', KEY); u.searchParams.delete('k');
-         history.replaceState(null, '', u.pathname + u.search + u.hash); }
-}
+let TOKEN = ls.get('adu.token');      // this device's sign-in session
+let ME = null, HEALTH = null;
 
 // ── helpers ───────────────────────────────────────────
 const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const linkify = s => esc(s).replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener">$1</a>');
 const fmtTime = ts => new Date(ts*1000).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
 const icon = (id, cls='ico') => `<svg class="${cls}"><use href="#${id}"/></svg>`;
-class NeedsPairing extends Error {}
+class NeedsSignIn extends Error {}
+class ApiError extends Error {}
 async function api(path, opts={}, timeout=90000){
-  if(IN_APP && !BASE) throw new NeedsPairing('');
+  if(IN_APP && !BASE) throw new NeedsSignIn('');
   const headers = {'Content-Type':'application/json'};
-  if(KEY) headers['X-ADU-Key'] = KEY;
+  if(TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
   let timer;
   const late = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), timeout); });
   try{
     const r = await Promise.race([fetch(BASE + path, {...opts, headers}), late]);
-    if(r.status === 401 || r.status === 429){
+    if(r.status === 401) throw new NeedsSignIn('');
+    if(!r.ok){
       const d = await r.json().catch(() => ({}));
-      throw new NeedsPairing(r.status === 429 ? (d.error || 'Too many wrong codes. Wait a minute.') : '');
+      throw new ApiError(d.error || ('Error ' + r.status));
     }
-    if(!r.ok) throw new Error(r.status);
     return await r.json();
   }finally{ clearTimeout(timer); }
 }
@@ -1537,7 +1789,8 @@ function renderChats(){
   chatsEl.innerHTML = html;
 }
 async function loadChats(){
-  try{ chats = await api('/api/chats'); }catch(e){ chats=[]; }
+  if(!ME){ chats=[]; renderChats(); return; }
+  try{ chats = await api('/api/chats'); }catch(e){ chats=[]; if(e instanceof NeedsSignIn) signedOut(); }
   renderChats();
 }
 chatsEl.addEventListener('click', async e => {
@@ -1603,6 +1856,7 @@ $('newBtn').addEventListener('click', newChat);
 async function send(text){
   text = (text ?? inp.value).trim();
   if(!text || busy) return;
+  if(!ME){ showSignIn(''); return; }
   inp.value=''; autosize(); setBusy(true);
   if(!current) current = {id:null, title:text.slice(0,60), messages:[]};
   current.messages.push({role:'user', text, ts:Date.now()/1000});
@@ -1618,8 +1872,8 @@ async function send(text){
     if(d.chat_id && current.id !== d.chat_id){ current.id = d.chat_id; history.pushState(null,'','#c='+d.chat_id); }
     if(d.title) current.title = d.title;
   }catch(e){
-    if(e instanceof NeedsPairing){ showConnect(e.message); reply = 'Connect to your computer first, then send that again.'; }
-    else reply = IN_APP || !isLocal
+    if(e instanceof NeedsSignIn){ signedOut(); reply = 'Please sign in again, then send that again.'; }
+    else reply = IN_APP || !(HEALTH && HEALTH.local)
       ? 'Can’t reach ADU on your computer. Check that ADU is open there and both devices are on the same Wi-Fi.'
       : 'Can’t reach ADU on your computer. Make sure it’s running (python adu.py), then try again.';
   }
@@ -1764,30 +2018,42 @@ function closeSide(){ document.body.classList.remove('side-open'); }
 $('menuBtn').addEventListener('click', () => document.body.classList.toggle('side-open'));
 $('scrim').addEventListener('click', closeSide);
 
-// ── pairing: "Connect phone" on the computer ──────────
-const pairModal=$('pairModal'), connModal=$('connModal'), footBtn=$('footBtn');
+// ── "Connect phone" on the computer ───────────────────
+const pairModal=$('pairModal'), signModal=$('signModal'), modeModal=$('modeModal');
 function openModal(m){ m.hidden = false; }
 function closeModal(m){ m.hidden = true; }
 pairModal.addEventListener('click', e => { if(e.target === pairModal || e.target.closest('[data-close]')) closeModal(pairModal); });
-document.addEventListener('keydown', e => { if(e.key === 'Escape') closeModal(pairModal); });
-async function showPair(){
+modeModal.addEventListener('click', e => {
+  if(ME && ME.mode && (e.target === modeModal || e.target.closest('[data-close]'))) closeModal(modeModal);
+});
+document.addEventListener('keydown', e => {
+  if(e.key !== 'Escape') return;
+  closeModal(pairModal);
+  if(ME && ME.mode) closeModal(modeModal);
+});
+$('phoneBtn').addEventListener('click', async () => {
+  closeSide();
   try{
-    const d = await api('/api/pair', {}, 8000);
+    const d = await api('/api/connect-info', {}, 8000);
     const qr = $('qr');
     qr.classList.toggle('none', !d.qr);
     qr.innerHTML = d.qr || 'Install the “qrcode” package to show a QR code here.';
-    $('pAddr').textContent = d.address; $('pKey').textContent = d.key;
+    $('pAddr').textContent = d.address;
     openModal(pairModal);
-  }catch(e){ alert('Couldn’t get the pairing details from ADU.'); }
-}
+  }catch(e){ alert('Couldn’t get the connection details from ADU.'); }
+});
 
-// ── pairing: "Connect" screen on the phone ────────────
-function showConnect(msg){
-  $('addrField').hidden = !IN_APP;                 // in a phone browser the address is this page
-  if(IN_APP && !$('cAddr').value) $('cAddr').value = BASE.replace(/^http:\/\//, '');
-  $('cErr').textContent = msg || '';
-  openModal(connModal);
-  if(!('ontouchstart' in window)) setTimeout(() => (IN_APP && !$('cAddr').value ? $('cAddr') : $('cKey')).focus(), 50);
+// ── sign-in: name + phone number ──────────────────────
+function showSignIn(msg){
+  closeModal(modeModal); closeModal(pairModal);
+  $('addrField').hidden = !IN_APP;              // in a browser the address is this page
+  if(IN_APP && !$('sAddr').value) $('sAddr').value = BASE.replace(/^http:\/\//, '');
+  $('sErr').textContent = msg || '';
+  openModal(signModal);
+  if(!('ontouchstart' in window)) setTimeout(() => {
+    const first = IN_APP && !$('sAddr').value ? $('sAddr') : $('sName').value ? $('sPhone') : $('sName');
+    first.focus();
+  }, 50);
 }
 function normAddress(raw){
   let a = raw.trim();
@@ -1796,76 +2062,129 @@ function normAddress(raw){
   const u = new URL(a);
   return u.protocol + '//' + u.hostname + ':' + (u.port || '5050');
 }
-$('connForm').addEventListener('submit', async e => {
+$('signForm').addEventListener('submit', async e => {
   e.preventDefault();
-  let addr = $('cAddr').value.trim(), key = $('cKey').value.trim().toUpperCase().replace(/\s+/g, '');
-  const m = addr.match(/[?&#]k=([A-Za-z0-9-]+)/);           // a whole pairing link was pasted
-  if(m){ key = key || m[1].toUpperCase(); addr = addr.replace(/[?#].*$/, ''); }
-  if(/^[A-Z0-9]{8}$/.test(key)) key = key.slice(0, 4) + '-' + key.slice(4);
+  const name = $('sName').value.trim().replace(/\s+/g, ' '), phone = $('sPhone').value.trim();
+  const err = m => { $('sErr').textContent = m; };
   let base = '';
   if(IN_APP){
-    try{ base = normAddress(addr); }catch(err){ base = ''; }
-    if(!base){ $('cErr').textContent = 'Enter the address shown on your computer, like 192.168.1.5:5050.'; return; }
+    try{ base = normAddress($('sAddr').value); }catch(x){ base = ''; }
+    if(!base) return err('Enter the computer’s address. On the computer, open ADU and click Connect phone to see it.');
   }
-  if(!key){ $('cErr').textContent = 'Enter the pairing code shown on your computer.'; return; }
-  const btn = $('cBtn'), oldBase = BASE, oldKey = KEY;
-  btn.disabled = true; btn.textContent = 'Connecting…'; $('cErr').textContent = '';
-  BASE = base; KEY = key;
+  if(!name) return err('Enter your name.');
+  const digits = phone.replace(/\D/g, '');
+  if(digits.length < 10 || digits.length > 15) return err('Enter a phone number with 10 to 15 digits.');
+  const btn = $('sBtn'), oldBase = BASE;
+  btn.disabled = true; btn.textContent = 'Signing in…'; err('');
+  BASE = base;
   try{
-    await api('/health', {}, 8000);
+    try{ HEALTH = await api('/health', {}, 8000); }
+    catch(x){ throw new ApiError('Can’t reach ' + (IN_APP ? base.replace(/^http:\/\//, '') : 'ADU') +
+      '. Check that ADU is open on the computer and both devices are on the same Wi-Fi.'); }
+    const d = await api('/api/auth/signin', {method:'POST', body: JSON.stringify({name, phone})}, 15000);
+    TOKEN = d.token; ME = d.user;
+    ls.set('adu.token', TOKEN);
     if(IN_APP) ls.set('adu.base', BASE);
-    ls.set('adu.key', KEY);
-    closeModal(connModal);
-    $('cKey').value = '';
-    await checkHealth(); loadChats();
-  }catch(err){
-    BASE = oldBase; KEY = oldKey;
-    $('cErr').textContent = err instanceof NeedsPairing
-      ? (err.message || 'That code isn’t right. Check the code on your computer.')
-      : 'Can’t reach ' + (base.replace(/^http:\/\//, '') || 'ADU') + '. Check the address, that ADU is open on the computer, and that both are on the same Wi-Fi.';
-  }finally{ btn.disabled = false; btn.textContent = 'Connect'; }
+    $('sPhone').value = '';
+    closeModal(signModal);
+    signedIn();
+  }catch(x){
+    BASE = oldBase;
+    err(x instanceof ApiError ? x.message : 'Something went wrong. Try again.');
+  }finally{ btn.disabled = false; btn.textContent = 'Continue'; }
 });
-
-// ── status ────────────────────────────────────────────
-function setFoot(label, iconId, onClick){
-  footBtn.hidden = !label;
-  footBtn.innerHTML = label ? icon(iconId) + label : '';
-  footBtn.onclick = onClick || null;
+$('outBtn').addEventListener('click', async () => {
+  if(!confirm(`Sign out ${ME ? ME.name : ''}?`)) return;
+  try{ await api('/api/auth/signout', {method:'POST'}, 8000); }catch(e){}
+  signedOut();
+});
+function signedOut(){
+  TOKEN = ''; ME = null; ls.set('adu.token', '');
+  chats = []; current = null; hush();
+  if(location.hash) history.replaceState(null, '', location.pathname);
+  renderChats(); renderThread(); paintMe();
+  showSignIn('');
 }
-async function checkHealth(){
-  const dot=$('dot'), st=$('status');
+function signedIn(){
+  paintMe();
+  current = null; renderThread();
+  loadChats();
+  if(!ME.mode) showMode(); else inp.focus();
+  const m = location.hash.match(/^#c=(\w+)/); if(m) openChat(m[1]);
+}
+
+// ── Online / Offline, chosen per user ─────────────────
+function showMode(){
+  const h = HEALTH || {};
+  $('onlineName').textContent = h.online_brain || 'an online AI';
+  $('onlineNote').hidden = !!h.online_ready;
+  $('offlineNote').hidden = !!h.offline_model;
+  modeModal.querySelectorAll('.mode-opt').forEach(b => b.classList.toggle('sel', !!ME && b.dataset.mode === ME.mode));
+  $('modeClose').hidden = !(ME && ME.mode);
+  $('keyForm').hidden = !(h.local && !h.online_ready);
+  $('kErr').textContent = '';
+  openModal(modeModal);
+}
+$('keyForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const key = $('kIn').value.trim(), btn = $('kBtn');
+  if(!key){ $('kErr').textContent = 'Paste your API key first.'; return; }
+  btn.disabled = true; btn.textContent = 'Saving…';
   try{
-    const d = await api('/health', {}, 8000);
-    isLocal = !!d.local;
-    dot.className = 'dot ' + (d.key_set ? 'ok' : 'warn');
-    st.textContent = isLocal ? (d.brain || 'Online') : `${d.computer || 'Computer'} · ${d.brain || 'Online'}`;
-    st.title = isLocal ? '' : 'Connected to ' + (d.computer || 'your computer');
-    $('hint').textContent = isLocal ? 'ADU runs on your computer and can open and close apps on it.'
-                                    : `Commands run on ${d.computer || 'your computer'}. ADU can open and close apps there.`;
-    if(isLocal) setFoot('Connect phone', 'i-phone', showPair);
-    else if(IN_APP) setFoot('Change', 'i-link', () => { closeSide(); showConnect(''); });
-    else setFoot('', '');
-    return true;
+    const d = await api('/api/settings/llm-key', {method:'POST', body: JSON.stringify({key})}, 10000);
+    HEALTH = {...(HEALTH || {}), online_ready: d.online_ready, online_brain: d.online_brain};
+    $('kIn').value = '';
+    showMode(); paintMe();
+  }catch(x){
+    if(x instanceof NeedsSignIn) signedOut(); else $('kErr').textContent = x.message || 'Couldn’t save the key.';
+  }finally{ btn.disabled = false; btn.textContent = 'Save key'; }
+});
+modeModal.querySelectorAll('.mode-opt').forEach(b => b.addEventListener('click', async () => {
+  try{
+    ME = await api('/api/me/mode', {method:'POST', body: JSON.stringify({mode: b.dataset.mode})}, 8000);
+    closeModal(modeModal); paintMe(); inp.focus();
   }catch(e){
-    if(e instanceof NeedsPairing){
-      dot.className = 'dot warn'; st.textContent = 'Not connected';
-      showConnect(e.message);
-    }else{
-      dot.className = 'dot err';
-      st.textContent = IN_APP ? 'Can’t reach your computer' : 'ADU not reachable';
-      if(IN_APP) showConnect('Can’t reach ' + BASE.replace(/^http:\/\//, '') + '. Is ADU open on your computer, on the same Wi-Fi?');
-    }
-    if(IN_APP) setFoot('Connect', 'i-link', () => { closeSide(); showConnect(''); });
-    return false;
+    if(e instanceof NeedsSignIn) signedOut(); else alert('Couldn’t change the mode: ' + e.message);
   }
+}));
+$('modeBtn').addEventListener('click', () => { closeSide(); showMode(); });
+
+// ── who's signed in + status ──────────────────────────
+function paintMe(){
+  const h = HEALTH || {}, dot = $('dot'), st = $('status'), mb = $('modeBtn');
+  $('meName').textContent = ME ? ME.name : 'Not signed in';
+  $('meAv').textContent = ME ? ME.name.trim().charAt(0).toUpperCase() : '?';
+  $('outBtn').hidden = !ME;
+  mb.hidden = !ME || !ME.mode;
+  $('phoneBtn').hidden = !h.local;
+  welcome.querySelector('h2').textContent = ME ? `How can I help, ${ME.name.split(' ')[0]}?` : 'How can I help?';
+  if(!HEALTH){ dot.className = 'dot err'; st.textContent = IN_APP ? 'Can’t reach your computer' : 'ADU not reachable'; return; }
+  const where = h.local ? '' : ` · ${h.computer || 'computer'}`;
+  if(ME && ME.mode === 'offline'){
+    mb.textContent = 'Offline'; mb.className = 'mode-pill offline';
+    dot.className = 'dot ' + (h.offline_model ? 'ok' : 'warn');
+    st.textContent = (h.offline_model ? 'Trained model' : 'Basic commands') + where;
+  }else{
+    mb.textContent = 'Online'; mb.className = 'mode-pill online';
+    dot.className = 'dot ' + (h.online_ready ? 'ok' : 'warn');
+    st.textContent = (h.online_ready ? (h.online_brain || 'Online') : 'No API key') + where;
+  }
+  $('hint').textContent = h.local ? 'ADU runs on your computer and can open and close apps on it.'
+                                  : `Commands run on ${h.computer || 'your computer'}. ADU can open and close apps there.`;
 }
 
 (async () => {
-  const ok = await checkHealth();
-  if(ok) loadChats();
   renderThread();
-  if(!('ontouchstart' in window)) inp.focus();
-  const m = location.hash.match(/^#c=(\w+)/); if(ok && m) openChat(m[1]);
+  try{ HEALTH = await api('/health', {}, 8000); }catch(e){ HEALTH = null; }
+  if(!HEALTH){
+    paintMe();
+    showSignIn(IN_APP && BASE ? 'Can’t reach ' + BASE.replace(/^http:\/\//, '') + '. Is ADU open on your computer, on the same Wi-Fi?' : '');
+    return;
+  }
+  if(TOKEN){
+    try{ ME = await api('/api/me', {}, 8000); }catch(e){ ME = null; }
+  }
+  if(ME) signedIn(); else { paintMe(); showSignIn(''); }
 })();
 </script>
 </body>
@@ -1883,28 +2202,6 @@ def _local_ip():
         return "127.0.0.1"
 
 
-def pair_key():
-    """The pairing code phones must send. Created once, kept in DATA_DIR/adu_pair_key.txt.
-    Delete that file (or set ADU_PAIR_KEY) to change it; paired phones then need the new code."""
-    env = os.environ.get("ADU_PAIR_KEY", "").strip().upper()
-    if env:
-        return env
-    path = os.path.join(DATA_DIR, "adu_pair_key.txt")
-    try:
-        with open(path) as f:
-            key = f.read().strip().upper()
-    except OSError:
-        key = ""
-    if not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", key):
-        import secrets
-        abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"          # no 0/O or 1/I to misread
-        key = "-".join("".join(secrets.choice(abc) for _ in range(4)) for _ in range(2))
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(key + "\n")
-    return key
-
-
 def _qr_svg(text):
     try:
         import qrcode
@@ -1919,39 +2216,41 @@ def _qr_svg(text):
 
 
 def create_app(port):
-    """The web app: chat UI + JSON API. Requests from this computer are trusted; anything
-    from another device (your phone) must send the pairing code in the X-ADU-Key header."""
-    import hmac
+    """The web app: chat UI + JSON API.
+
+    Sign-in protocol (name + phone number):
+      POST /api/auth/signin  {name, phone}  -> {token, user}   new number = new account;
+                                                               known number = name must match
+      Every other /api call sends  Authorization: Bearer <token>  and only sees that user's chats.
+      POST /api/auth/signout                -> ends this session
+      GET  /api/me, POST /api/me/mode {mode: "online"|"offline"}
+    """
     import time
-    from flask import Flask, request, jsonify
+    from flask import Flask, request, jsonify, g
     app = Flask(__name__)
-    key = pair_key()
-    store = ChatStore(os.path.join(DATA_DIR, "adu_chats.json"))
-    failures = {}                                   # ip -> times of recent wrong codes
-    open_paths = {"/", "/manifest.webmanifest", "/icon.png"}
+    db = UserDB(os.path.join(DATA_DIR, "adu.db"))
+    legacy_json = os.path.join(DATA_DIR, "adu_chats.json")
+    failures = {}                                   # ip -> times of recent failed sign-ins
+    public = {"/", "/manifest.webmanifest", "/icon.png", "/health", "/api/auth/signin", "/api/connect-info"}
 
     def is_local():
-        # Also check the Host header, so a web page can't reach us through DNS rebinding.
+        # Also check the Host header, so a web page can't pose as local through DNS rebinding.
         host = request.host.rsplit(":", 1)[0].strip("[]").lower()
         return request.remote_addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and \
             host in ("localhost", "127.0.0.1", "::1")
 
+    def bearer():
+        h = request.headers.get("Authorization", "")
+        return h[7:].strip() if h.lower().startswith("bearer ") else ""
+
     @app.before_request
-    def require_pairing():
-        if request.path in open_paths or is_local():
+    def require_sign_in():
+        if request.path in public:
             return None
-        ip, now = request.remote_addr, time.time()
-        recent = [t for t in failures.get(ip, []) if now - t < 60]
-        if len(recent) >= 10:
-            failures[ip] = recent
-            return jsonify(error="Too many wrong codes. Wait a minute."), 429
-        given = (request.headers.get("X-ADU-Key") or "").strip().upper()
-        if given and hmac.compare_digest(given.encode(), key.encode()):
-            failures.pop(ip, None)
-            return None
-        if given:
-            failures[ip] = recent + [now]
-        return jsonify(error="pairing code required"), 401
+        g.user = db.user_for_token(bearer())
+        if not g.user:
+            return jsonify(error="Please sign in."), 401
+        return None
 
     @app.route("/")
     def index():
@@ -1970,31 +2269,75 @@ def create_app(port):
                        icons=[{"src": "icon.png", "sizes": "192x192", "type": "image/png",
                                "purpose": "any maskable"}])
 
-    @app.route("/api/pair")
-    def pair():
-        # Only shown on this computer: it hands out the code.
-        if not is_local():
-            return jsonify(error="only available on the computer running ADU"), 403
-        address = f"{_local_ip()}:{port}"
-        link = f"http://{address}/?k={key}"
-        return jsonify(address=address, key=key, link=link, qr=_qr_svg(link))
-
     @app.route("/health")
     def health():
-        return jsonify(ok=True, key_set=bool(llm_ready() or offline_brain()), brain=brain_summary(),
-                       name=config.ASSISTANT_NAME, computer=socket.gethostname().split(".")[0],
-                       local=is_local())
+        return jsonify(ok=True, name=config.ASSISTANT_NAME, computer=socket.gethostname().split(".")[0],
+                       local=is_local(), online_ready=llm_ready(), online_brain=config.LLM_PROVIDER.capitalize(),
+                       offline_model=bool(offline_brain()))
 
+    @app.route("/api/connect-info")
+    def connect_info():
+        address = f"{_local_ip()}:{port}"
+        link = f"http://{address}/"
+        return jsonify(address=address, link=link, qr=_qr_svg(link))
+
+    # ── sign-in ───────────────────────────────────────
+    @app.route("/api/auth/signin", methods=["POST"])
+    def signin():
+        ip, now = request.remote_addr, time.time()
+        recent = [t for t in failures.get(ip, []) if now - t < 60]
+        if len(recent) >= 10:
+            failures[ip] = recent
+            return jsonify(error="Too many attempts. Wait a minute and try again."), 429
+        data = request.get_json(silent=True) or {}
+        try:
+            token, user, created = db.sign_in(data.get("name"), data.get("phone"))
+        except SignInError as e:
+            failures[ip] = recent + [now]
+            return jsonify(error=str(e)), 400
+        imported = db.import_legacy(user["id"], legacy_json) if is_local() else 0
+        return jsonify(token=token, user=user, created=created, imported=imported)
+
+    @app.route("/api/auth/signout", methods=["POST"])
+    def signout():
+        db.sign_out(bearer())
+        return jsonify(ok=True)
+
+    @app.route("/api/settings/llm-key", methods=["POST"])
+    def set_llm_key():
+        # Only from the computer itself: the key is for this machine.
+        if not is_local():
+            return jsonify(error="Add the API key on the computer running ADU."), 403
+        try:
+            save_llm_key((request.get_json(silent=True) or {}).get("key") or "")
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        return jsonify(ok=True, online_ready=llm_ready(), online_brain=config.LLM_PROVIDER.capitalize())
+
+    @app.route("/api/me")
+    def me():
+        return jsonify(g.user)
+
+    @app.route("/api/me/mode", methods=["POST"])
+    def set_mode():
+        mode = (request.get_json(silent=True) or {}).get("mode")
+        try:
+            db.set_mode(g.user["id"], mode)
+        except SignInError as e:
+            return jsonify(error=str(e)), 400
+        return jsonify(dict(g.user, mode=mode))
+
+    # ── this user's chats ─────────────────────────────
     @app.route("/api/chats")
     def list_chats():
-        return jsonify(store.list())
+        return jsonify(db.list(g.user["id"]))
 
     @app.route("/api/chats/<cid>", methods=["GET", "DELETE"])
     def one_chat(cid):
         if request.method == "DELETE":
-            store.delete(cid)
+            db.delete(g.user["id"], cid)
             return jsonify(ok=True)
-        c = store.get(cid)
+        c = db.get(g.user["id"], cid)
         return (jsonify(c), 200) if c else (jsonify(error="not found"), 404)
 
     @app.route("/chat", methods=["POST"])
@@ -2003,15 +2346,16 @@ def create_app(port):
         command = (data.get("command") or "").strip()
         if not command:
             return jsonify(reply="")
-        prev = store.get(data.get("chat_id") or "")
+        uid = g.user["id"]
+        prev = db.get(uid, data.get("chat_id") or "")
         history = prev["messages"] if prev else []
         try:
-            reply = handle(command, history)
+            reply = handle(command, history, mode=g.user["mode"] or "online")
         except Exception as e:
             reply = f"Something went wrong: {e}"
-        cid = store.add(prev and prev["id"], "user", command)
-        store.add(cid, "assistant", reply)
-        return jsonify(reply=reply, chat_id=cid, title=store.get(cid)["title"])
+        cid = db.add(uid, prev and prev["id"], "user", command)
+        db.add(uid, cid, "assistant", reply)
+        return jsonify(reply=reply, chat_id=cid, title=db.get(uid, cid)["title"])
 
     return app
 
@@ -2049,8 +2393,8 @@ def run_server(open_browser=True):
     print("\n" + "=" * 52)
     print(f"  {config.ASSISTANT_NAME} is running!")
     print(f"  This computer : http://localhost:{port}")
-    print(f"  Your phone    : ADU app, or http://{ip}:{port}")
-    print(f"  Pairing code  : {pair_key()}   (phone + computer on the same Wi-Fi)")
+    print(f"  Your phone    : ADU app (address {ip}:{port}), or http://{ip}:{port}")
+    print("  Sign in with your name + phone number (phone and computer on the same Wi-Fi)")
     print("=" * 52 + "\n")
     if open_browser and not os.environ.get("ADU_NO_BROWSER"):
         threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{port}")).start()
@@ -2510,7 +2854,7 @@ def run_desktop():
             if _adu_running(port):
                 break
             time.sleep(0.1)
-    print(f"[ADU] Phone pairing code: {pair_key()}  ({_local_ip()}:{port})")
+    print(f"[ADU] Phones on this Wi-Fi can connect to {_local_ip()}:{port}")
     webview.create_window(config.ASSISTANT_NAME, f"http://localhost:{port}/", js_api=_DesktopBridge(),
                           width=1180, height=780, min_size=(420, 560), background_color="#0b0c10",
                           text_select=True)

@@ -7,7 +7,9 @@ dist/
 .env
 adu_chats.json
 adu_chats.json.tmp
-adu_pair_key.txt
+adu.db
+adu.db-*
+adu_chats.json.imported
 adu_model.json
 .DS_Store
 

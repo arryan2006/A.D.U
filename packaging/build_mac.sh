@@ -16,10 +16,10 @@ PY=.venv/bin/python
 # this folder's API key and chat history so the app starts where the web version left off.
 DATA="$HOME/Library/Application Support/ADU"
 mkdir -p "$DATA"
-for f in .env adu_chats.json adu_pair_key.txt adu_model.json; do
+for f in .env adu_chats.json adu_model.json; do
   if [ -f "$f" ] && [ ! -f "$DATA/$f" ]; then cp "$f" "$DATA/$f"; echo "Copied $f to $DATA"; fi
 done
-chmod 600 "$DATA/.env" "$DATA/adu_pair_key.txt" 2>/dev/null || true
+chmod 600 "$DATA/.env" 2>/dev/null || true
 
 if [ "${1:-}" = "--install" ]; then
   rm -rf /Applications/ADU.app && cp -R dist/ADU.app /Applications/ && echo "Installed /Applications/ADU.app"

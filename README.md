@@ -72,16 +72,29 @@ ADU's brain runs on your computer. The **desktop app** is ADU in its own window.
 **phone app** is a remote for it: what you say on the phone runs on the computer.
 
 ### Desktop app (macOS)
+The Mac app (`ADU.app`) only runs on a Mac; for Windows use ADU.exe below.
 ```bash
 packaging/build_mac.sh            # builds dist/ADU.app   (add --install to copy it to /Applications)
 ```
-Double-click `ADU.app`. Its chats, pairing code and `.env` key live in
+Double-click `ADU.app`. Its database (`adu.db`) and `.env` key live in
 `~/Library/Application Support/ADU` (the first build copies them from this folder).
 Without building: `python adu.py desktop`.
 
+### Desktop app (Windows)
+Download **ADU.exe** from this repo's [Releases page](../../releases/tag/windows-latest) and
+double-click it: one file, no install, no Python. If Windows says "Windows protected your PC",
+click **More info -> Run anyway** (the app isn't code-signed). On first launch, sign in and choose
+Online or Offline; to go online, paste a Groq or Gemini API key when ADU asks.
+
+The .exe is built on a Windows machine by GitHub Actions (`.github/workflows/windows-exe.yml`)
+every time the app changes. To build it yourself on Windows:
+`py -m pip install -r requirements.txt pyinstaller` then
+`py -m PyInstaller --noconfirm packaging\ADU-windows.spec` -> `dist\ADU.exe`.
+
 ### Phone app (iPhone + Android)
-1. On the computer, open ADU and click **Connect phone** (bottom-left). It shows an address and a code.
-2. In the phone app, enter both. Phone and computer must be on the same Wi-Fi.
+1. On the computer, open ADU and click **Connect phone** (sidebar). It shows the computer's address.
+2. In the phone app, enter that address with your name and phone number. Phone and computer
+   must be on the same Wi-Fi.
 
 No app installed? Scan the QR code in **Connect phone** with the phone's camera: ADU opens in the
 browser, and **Add to Home Screen** keeps it like an app.
@@ -97,8 +110,19 @@ npx cap open ios                  # Xcode -> pick your Team under Signing -> Run
 The Android build is `mobile/android/app/build/outputs/apk/debug/app-debug.apk`; copy it to the
 phone and open it to install (allow "install unknown apps" when asked).
 
-**Pairing code:** only devices with it can use ADU from the network; requests from the
-computer itself don't need it. To change it, delete `adu_pair_key.txt` and restart ADU.
+### Accounts, private history, Online / Offline
+- **Sign in with name + phone number.** A new number creates an account; a known number signs
+  in only with the same name. Users, sessions and chats are stored in `adu.db` (SQLite) on the
+  computer running ADU, and every chat belongs to one user: nobody else can list, open, continue
+  or delete it.
+- **Online or Offline, per user.** After the first sign-in each person chooses *Connect to the
+  internet* (Groq/Gemini answers) or *Run the offline assistant* (only the trained model and
+  keyword rules, no AI service). Switch any time with the Online/Offline button in the sidebar.
+  If the internet drops while Online, ADU falls back to the offline brain.
+- Chats saved before accounts existed move into the first account signed in **on the computer
+  itself** (never a phone).
+- No password or SMS code is used: anyone who knows a person's name and number, and is on the
+  same Wi-Fi, can sign in as them. Only run ADU on a network you trust.
 
 ---
 

@@ -1,0 +1,99 @@
+# Builds the Windows desktop app (one file: ADU.exe) on a Windows machine, checks it starts,
+# and publishes it on the repo's Releases page as "ADU for Windows" so it downloads as a
+# plain .exe (not a zip). Runs on every push that changes the app, or by hand from the
+# Actions tab ("Run workflow").
+name: Windows app (ADU.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - adu.py
+      - requirements.txt
+      - packaging/**
+      - assets/**
+      - .github/workflows/windows-exe.yml
+
+permissions:
+  contents: write          # to publish the release
+
+concurrency:
+  group: windows-exe
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      ADU_NO_BROWSER: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Check the source runs on Windows
+        shell: pwsh
+        run: |
+          $p = Start-Process python -ArgumentList "adu.py","web" -PassThru -WindowStyle Hidden
+          $ok = $false
+          foreach ($i in 1..40) {
+            try { $h = Invoke-RestMethod http://localhost:5050/health -TimeoutSec 2; $ok = $h.ok; break } catch { Start-Sleep 1 }
+          }
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { throw "adu.py did not start" }
+          "Source OK: $($h | ConvertTo-Json -Compress)"
+
+      - name: Build ADU.exe
+        run: python -m PyInstaller --noconfirm --clean packaging/ADU-windows.spec
+
+      - name: Check ADU.exe starts (server and desktop window)
+        shell: pwsh
+        run: |
+          $exe = "dist\ADU.exe"
+          "Size: {0:N1} MB" -f ((Get-Item $exe).Length / 1MB)
+          foreach ($mode in "web", "desktop") {
+            $p = Start-Process $exe -ArgumentList $mode -PassThru
+            $ok = $false
+            foreach ($i in 1..60) {
+              try { $h = Invoke-RestMethod http://localhost:5050/health -TimeoutSec 2; $ok = $h.ok; break } catch { Start-Sleep 1 }
+            }
+            Start-Sleep 5
+            $alive = -not $p.HasExited
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep 2
+            if (-not ($ok -and $alive)) { throw "ADU.exe $mode failed (health=$ok, running=$alive)" }
+            "ADU.exe $mode OK"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ADU-windows
+          path: dist/ADU.exe
+
+      - name: Publish on the Releases page
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete windows-latest --yes --cleanup-tag 2>$null
+          $notes = @"
+          Download **ADU.exe**, then double-click it. No install or Python needed.
+
+          - Windows may show "Windows protected your PC" because the app isn't code-signed: click **More info -> Run anyway**.
+          - The first time, sign in with your name and phone number, then choose Online or Offline. To go online, paste a Groq or Gemini API key when ADU asks.
+          - Needs Windows 10 or 11 with the Microsoft Edge WebView2 runtime (already on most PCs).
+
+          Built from commit ${{ github.sha }}.
+          "@
+          gh release create windows-latest dist/ADU.exe --title "ADU for Windows" --notes $notes --target ${{ github.sha }} --latest

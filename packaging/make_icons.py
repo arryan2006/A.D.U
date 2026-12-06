@@ -2,8 +2,8 @@
 
     .venv/bin/python packaging/make_icons.py
 
-Writes assets/icon.png (1024px master), assets/ADU.icns (macOS) and
-assets/icon-192.png (phone home-screen icon served by the web app).
+Writes assets/icon.png (1024px master), assets/ADU.icns (macOS), assets/ADU.ico (Windows)
+and assets/icon-192.png (phone home-screen icon served by the web app).
 Needs Pillow (pip install pillow).
 """
 import os
@@ -64,6 +64,8 @@ def main():
     full = draw(1024, rounded=False)
     full.convert("RGB").save(os.path.join(ASSETS, "icon.png"))
     draw(192, rounded=False).convert("RGB").save(os.path.join(ASSETS, "icon-192.png"), optimize=True)
+    # Windows .exe icon (all the sizes Explorer and the taskbar use).
+    mac.save(os.path.join(ASSETS, "ADU.ico"), sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
     if sys.platform == "darwin" and shutil.which("iconutil"):
         iconset = os.path.join(ASSETS, "ADU.iconset")
