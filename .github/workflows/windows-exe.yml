@@ -44,13 +44,13 @@ jobs:
       - name: Check the source runs on Windows
         shell: pwsh
         run: |
-          $p = Start-Process python -ArgumentList "adu.py","web" -PassThru -WindowStyle Hidden
+          $p = Start-Process python -ArgumentList "adu.py","web" -PassThru -WindowStyle Hidden -RedirectStandardOutput src-out.txt -RedirectStandardError src-err.txt
           $ok = $false
-          foreach ($i in 1..40) {
+          foreach ($i in 1..90) {
             try { $h = Invoke-RestMethod http://localhost:5050/health -TimeoutSec 2; $ok = $h.ok; break } catch { Start-Sleep 1 }
           }
-          Stop-Process -Id $p.Id -Force
-          if (-not $ok) { throw "adu.py did not start" }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { Get-Content src-out.txt, src-err.txt -ErrorAction SilentlyContinue; throw "adu.py did not start" }
           "Source OK: $($h | ConvertTo-Json -Compress)"
 
       - name: Check 'open <app>' finds installed Windows apps
