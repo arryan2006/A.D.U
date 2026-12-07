@@ -53,6 +53,12 @@ jobs:
           if (-not $ok) { throw "adu.py did not start" }
           "Source OK: $($h | ConvertTo-Json -Compress)"
 
+      - name: Check 'open <app>' finds installed Windows apps
+        env:
+          ADU_NO_BROWSER: "1"
+        run: |
+          python -c "import adu; apps = adu._windows_apps(); print(len(apps), 'Start-menu apps, e.g.', sorted(a[0] for a in apps)[:15]); r = {n: adu.find_app(n) for n in ['edge', 'Microsoft Edge', 'files', 'notepad', 'calculator', 'settings', 'paint', 'powershell']}; [print(repr(k), '->', v) for k, v in r.items()]; bad = [k for k in ['edge', 'files', 'notepad', 'settings', 'powershell'] if not r[k]]; assert not bad, bad"
+
       - name: Build ADU.exe
         run: python -m PyInstaller --noconfirm --clean packaging/ADU-windows.spec
 

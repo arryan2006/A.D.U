@@ -41,10 +41,12 @@ import os
 import platform
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 import xml.etree.ElementTree as ET
 
@@ -124,20 +126,156 @@ class config:
 SYSTEM = platform.system()   # 'Windows' | 'Darwin' (mac) | 'Linux'
 
 
+# Spoken nicknames -> the name the app is installed under (or a URI that opens it).
+APP_ALIASES = {
+    "Windows": {
+        "edge": "Microsoft Edge", "microsoft edge": "Microsoft Edge", "chrome": "Google Chrome",
+        "files": "explorer", "file explorer": "explorer", "explorer": "explorer", "my computer": "explorer",
+        "this pc": "explorer", "finder": "explorer", "documents": "explorer",
+        "settings": "ms-settings:", "store": "ms-windows-store:", "microsoft store": "ms-windows-store:",
+        "calculator": "calc", "notepad": "notepad", "paint": "mspaint", "cmd": "cmd",
+        "command prompt": "cmd", "terminal": "wt", "task manager": "taskmgr", "control panel": "control",
+        "word": "Word", "excel": "Excel", "powerpoint": "PowerPoint", "outlook": "Outlook",
+        "camera": "Camera", "photos": "Photos", "mail": "Mail", "clock": "Clock", "maps": "Maps",
+        "music": "Apple Music", "itunes": "Apple Music", "teams": "Microsoft Teams", "vs code": "Visual Studio Code",
+        "vscode": "Visual Studio Code", "code": "Visual Studio Code",
+    },
+    "Darwin": {
+        "files": "Finder", "file explorer": "Finder", "explorer": "Finder", "edge": "Microsoft Edge",
+        "chrome": "Google Chrome", "apple music": "Music", "itunes": "Music", "settings": "System Settings",
+        "system preferences": "System Settings", "word": "Microsoft Word", "excel": "Microsoft Excel",
+        "powerpoint": "Microsoft PowerPoint", "vs code": "Visual Studio Code", "vscode": "Visual Studio Code",
+        "terminal": "Terminal", "calculator": "Calculator", "notes": "Notes", "teams": "Microsoft Teams",
+    },
+}
+# If the app isn't installed, open its website instead.
+APP_WEB = {
+    "whatsapp": "https://web.whatsapp.com", "apple music": "https://music.apple.com", "music": "https://music.apple.com",
+    "spotify": "https://open.spotify.com", "youtube": "https://www.youtube.com", "youtube music": "https://music.youtube.com",
+    "gmail": "https://mail.google.com", "instagram": "https://www.instagram.com", "telegram": "https://web.telegram.org",
+    "netflix": "https://www.netflix.com", "chatgpt": "https://chatgpt.com", "teams": "https://teams.microsoft.com",
+    "outlook": "https://outlook.live.com", "word": "https://www.office.com", "excel": "https://www.office.com",
+    "powerpoint": "https://www.office.com", "discord": "https://discord.com/app", "facebook": "https://www.facebook.com",
+    "twitter": "https://x.com", "x": "https://x.com", "linkedin": "https://www.linkedin.com", "maps": "https://maps.google.com",
+}
+
+
+def _app_key(s):
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def _best_app_match(name, names):
+    """Pick the installed app whose name best matches what was said (or None)."""
+    want = _app_key(name)
+    if not want:
+        return None
+    words, best, best_score = want.split(), None, 0
+    for n in names:
+        k = _app_key(n)
+        if not k or "uninstall" in k:
+            continue
+        if k == want:
+            score = 100
+        elif k.replace(" ", "") == want.replace(" ", ""):
+            score = 95
+        elif k.startswith(want + " ") or k.endswith(" " + want):
+            score = 80 - len(k) / 100
+        elif all(re.search(r"\b" + re.escape(w), k) for w in words):
+            score = 60 - len(k) / 100
+        else:
+            continue
+        if score > best_score:
+            best, best_score = n, score
+    return best
+
+
+_WIN_APPS = {"at": 0, "apps": []}
+
+
+def _windows_apps():
+    """(name, launch target) for every Start-menu app: desktop programs and Microsoft Store apps."""
+    if _WIN_APPS["apps"] and time.time() - _WIN_APPS["at"] < 300:
+        return _WIN_APPS["apps"]
+    apps = []
+    try:     # Get-StartApps lists Store apps (WhatsApp, Apple Music...) too; launch them via shell:AppsFolder
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+        data = json.loads(out) if out else []
+        for a in data if isinstance(data, list) else [data]:
+            if a.get("Name") and a.get("AppID"):
+                apps.append((a["Name"], "shell:AppsFolder\\" + a["AppID"]))
+    except Exception:
+        pass
+    for root in (os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+                 os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs")):
+        for dirpath, _, files in os.walk(root):
+            for f in files:
+                if f.lower().endswith((".lnk", ".url", ".appref-ms")):
+                    apps.append((os.path.splitext(f)[0], os.path.join(dirpath, f)))
+    _WIN_APPS.update(at=time.time(), apps=apps)
+    return apps
+
+
+def find_app(name):
+    """Return (display name, launch target) for an installed app, or None. No app is started."""
+    said = name.strip()
+    alias = APP_ALIASES.get(SYSTEM, {}).get(_app_key(said), said)
+    if SYSTEM == "Windows":
+        if alias.endswith(":") or alias.lower() in ("explorer", "calc", "notepad", "mspaint", "cmd", "taskmgr", "control"):
+            return alias, alias                         # built-ins and ms-settings: style URIs
+        apps = _windows_apps()
+        names = [a[0] for a in apps]
+        hit = _best_app_match(alias, names) or (alias != said and _best_app_match(said, names))
+        if hit:
+            return hit, dict(apps)[hit]
+        if shutil.which(alias):                         # something on PATH, e.g. 'wt', 'code'
+            return alias, shutil.which(alias)
+        return None
+    if SYSTEM == "Darwin":
+        names = {}
+        for root in ("/Applications", "/System/Applications", "/System/Applications/Utilities",
+                     "/Applications/Utilities", os.path.expanduser("~/Applications"),
+                     "/System/Library/CoreServices"):
+            try:
+                for f in os.listdir(root):
+                    if f.endswith(".app"):
+                        names.setdefault(f[:-4], os.path.join(root, f))
+            except OSError:
+                pass
+        hit = _best_app_match(alias, names) or (alias != said and _best_app_match(said, names))
+        return (hit, names[hit]) if hit else None
+    path = shutil.which(alias) or shutil.which(alias.lower())
+    return (alias, path) if path else None
+
+
 def open_app(name):
-    name = name.strip()
+    name = name.strip().strip(".!?")
     if not name:
         return "Which app?"
+    found = find_app(name)
     try:
-        if SYSTEM == "Windows":
-            os.startfile(name)            # ShellExecute: finds 'chrome', 'notepad'... with no shell to inject into
-        elif SYSTEM == "Darwin":
-            subprocess.Popen(["open", "-a", name])
-        else:
-            subprocess.Popen([name])
-        return f"Opening {name}"
+        if found:
+            label, target = found
+            if SYSTEM == "Windows":
+                if target.startswith("shell:AppsFolder"):
+                    subprocess.Popen(["explorer.exe", target])     # Microsoft Store apps
+                else:
+                    os.startfile(target)          # ShellExecute with a fixed target: no shell to inject into
+            elif SYSTEM == "Darwin":
+                subprocess.run(["open", target], check=True, timeout=15)
+            else:
+                subprocess.Popen([target])
+            return f"Opening {label}"
     except Exception:
-        return f"Couldn't open {name}. Check the app name."
+        pass
+    web = APP_WEB.get(_app_key(name))
+    if web:
+        webbrowser.open(web)
+        return f"{name} isn't installed on this computer, so I opened it on the web."
+    return f"I couldn't find an app called {name} on this computer."
 
 
 def close_app(name):
